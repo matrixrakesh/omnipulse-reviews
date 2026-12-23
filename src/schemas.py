@@ -1,4 +1,5 @@
-from typing import Any, Dict, Literal, List, Optional
+from typing import Any, Dict, List, Literal, Optional
+
 from pydantic import BaseModel, Field
 
 
@@ -48,8 +49,11 @@ class DeadLetterRecord(BaseModel):
     review: RawReview
     error_type: str
     error_message: str
+    last_error: Optional[str] = Field(default=None, description="Most recent failure message")
     attempts: int = Field(ge=1)
-    failed_at: str = Field(..., description="ISO-8601 UTC timestamp")
+    failed_at: str = Field(..., description="ISO-8601 UTC timestamp of first failure")
+    updated_at: Optional[str] = Field(default=None, description="ISO-8601 UTC timestamp of latest failure")
+    resolved_at: Optional[str] = Field(default=None, description="ISO-8601 UTC timestamp when later succeeded")
 
 
 class AnalyzedReview(BaseModel):
@@ -59,6 +63,7 @@ class AnalyzedReview(BaseModel):
     latency_ms: float = Field(ge=0.0)
     model: str
     analyzed_at: str = Field(..., description="ISO-8601 UTC timestamp")
+    updated_at: Optional[str] = Field(default=None, description="ISO-8601 UTC timestamp of latest analysis")
 
 
 class AggregatedMetrics(BaseModel):

@@ -66,6 +66,59 @@ async def test_appstore_adapter_skips_metadata_and_handles_single_entry():
 
 
 @pytest.mark.asyncio
+async def test_appstore_adapter_skips_malformed_entries():
+    payload = {
+        "feed": {
+            "entry": [
+                "not-a-dict",
+                {
+                    "im:rating": {"label": "5"},
+                    "content": {"label": "Missing id"},
+                    "updated": {"label": "2026-12-01T08:00:00Z"},
+                },
+                {
+                    "id": {"label": "rev-bad-rating"},
+                    "im:rating": {"label": "not-a-number"},
+                    "content": {"label": "Bad rating"},
+                    "updated": {"label": "2026-12-01T08:00:00Z"},
+                },
+                {
+                    "id": {"label": "rev-out-of-range"},
+                    "im:rating": {"label": "9"},
+                    "content": {"label": "Rating out of range"},
+                    "updated": {"label": "2026-12-01T08:00:00Z"},
+                },
+                {
+                    "id": {"label": "rev-missing-updated"},
+                    "im:rating": {"label": "4"},
+                    "content": {"label": "Missing timestamp"},
+                },
+                {
+                    "id": {"label": "rev-valid-no-author"},
+                    "author": {},
+                    "im:rating": {"label": "4"},
+                    "content": {"label": "Works well without author name."},
+                    "updated": {"label": "2026-12-01T10:00:00Z"},
+                },
+            ]
+        }
+    }
+
+    real_client = httpx.AsyncClient
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, json=payload))
+    with patch(
+        "src.adapters.appstore.httpx.AsyncClient",
+        lambda **kw: real_client(transport=transport, **kw),
+    ):
+        reviews = await fetch_appstore_reviews(app_id="12345")
+
+    assert len(reviews) == 1
+    assert reviews[0].review_id == "rev-valid-no-author"
+    assert reviews[0].author == "Anonymous"
+    assert reviews[0].rating == 4
+
+
+@pytest.mark.asyncio
 async def test_playstore_adapter_normalizes_and_skips_blank(monkeypatch):
     fake_module = types.ModuleType("google_play_scraper")
 

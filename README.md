@@ -1,13 +1,21 @@
 # OmniPulse — Async Multi-Source Review Analysis & Insights Engine
 
-A generic, platform-agnostic review intelligence engine built with Python, `asyncio`, Pydantic v2, FastAPI, and LLMs. It ingests live customer reviews from multiple sources (Apple App Store, Google Play Store, YouTube, CSVs), normalizes them into a canonical schema, extracts structured multi-label insights with bounded concurrency, and serves real-time manager summaries.
+A generic, platform-agnostic review intelligence engine built with Python, `asyncio`, Pydantic v2, FastAPI, and LLMs. It ingests live customer reviews from multiple sources (Apple App Store, Google Play Store, CSVs, and planned YouTube Data API v3 support), normalizes them into a canonical schema, extracts structured multi-label insights with bounded concurrency, and serves real-time manager summaries.
+
+## Documentation
+
+- [INSTALL.md](INSTALL.md) — Step-by-step installation, free-tier Gemini/Groq setup, and troubleshooting
+- [docs/API.md](docs/API.md) — Full endpoint reference, request/response schemas, and SSE event format
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — System design, deduplication, concurrency, and reliability model
+- [docs/DATA_SOURCES.md](docs/DATA_SOURCES.md) — Adapter status, parameters, and custom adapter guide
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Development workflow and PR checks
 
 ## Architecture
 
 ```text
-[Apple App Store]  [Google Play]  [YouTube API]  [CSV]
-        \              |              /            /
-         +--------------+--------------+------------+
+[Apple App Store]  [Google Play]  [CSV]  [YouTube API (planned)]
+        \              |           /            /
+         +-------------+----------+------------+
                         v
             Canonical RawReview Schema
                         |
@@ -25,7 +33,11 @@ A generic, platform-agnostic review intelligence engine built with Python, `asyn
 
 ```text
 omnipulse-reviews/
+├── .github/
+│   └── workflows/
+│       └── ci.yml
 ├── docs/
+│   ├── API.md
 │   ├── ARCHITECTURE.md
 │   └── DATA_SOURCES.md
 ├── src/
@@ -44,21 +56,26 @@ omnipulse-reviews/
 │   ├── conftest.py
 │   ├── test_schemas.py
 │   ├── test_adapters.py
+│   ├── test_store.py
 │   ├── test_pipeline.py
 │   └── test_api.py
 ├── .env.example
 ├── CONTRIBUTING.md
+├── INSTALL.md
+├── pyproject.toml
 ├── requirements.txt
 └── README.md
 ```
 
 ## Quick Start
 
+For full OS-specific instructions and troubleshooting, see [INSTALL.md](INSTALL.md).
+
 ```bash
-python -m venv .venv
+python3 -m venv .venv
 source .venv/bin/activate  # On Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-cp .env.example .env       # Set LLM_PROVIDER, LLM_API_KEY, and LLM_MODEL
+cp .env.example .env       # Add GEMINI_API_KEY (default) or GROQ_API_KEY
 ```
 
 ## Run the FastAPI Service
@@ -67,48 +84,23 @@ cp .env.example .env       # Set LLM_PROVIDER, LLM_API_KEY, and LLM_MODEL
 uvicorn src.main:app --reload
 ```
 
+Interactive Swagger docs: `http://127.0.0.1:8000/docs`
+
 ### API Endpoints
 
 - `GET /health` — Service status, active store backend, provider/model config (no secrets), and stored record counts.
 - `POST /ingest` — Fetches reviews from an adapter (`apple_appstore`, `google_play`, or `csv`), normalizes to `RawReview`, and deduplicates by `(source, review_id)`.
 - `POST /analyze` — Runs bounded async LLM classification with retries and DLQ isolation, returning aggregated metrics, insights, and DLQ records.
-- `GET /summary/stream` — Streams a stakeholder summary via Server-Sent Events (SSE).
+- `GET /summary/stream` — Streams a stakeholder summary via Server-Sent Events (SSE) with disconnect handling.
 
-Example requests:
+See [docs/API.md](docs/API.md) for complete payload schemas and status codes.
 
-```bash
-# Health check (works without an LLM API key)
-curl http://127.0.0.1:8000/health
-
-# Ingest Apple App Store reviews
-curl -X POST http://127.0.0.1:8000/ingest \
-  -H "Content-Type: application/json" \
-  -d '{"source": "apple_appstore", "params": {"app_id": "434613896", "country": "in"}}'
-
-# Ingest Google Play reviews
-curl -X POST http://127.0.0.1:8000/ingest \
-  -H "Content-Type: application/json" \
-  -d '{"source": "google_play", "params": {"app_id": "com.example.app", "count": 50}}'
-
-# Ingest inline CSV content (or pass params.file_path)
-curl -X POST http://127.0.0.1:8000/ingest \
-  -H "Content-Type: application/json" \
-  -d '{"source": "csv", "params": {"csv_content": "review_id,rating,text\n1,5,Great app!"}}'
-
-# Analyze unanalyzed reviews in the store (requires LLM key in .env)
-curl -X POST http://127.0.0.1:8000/analyze \
-  -H "Content-Type: application/json" \
-  -d '{"only_unanalyzed": true}'
-
-# Stream SSE manager summary (requires LLM key in .env)
-curl -N http://127.0.0.1:8000/summary/stream
-```
-
-## Run Tests (Offline)
+## Run Tests & Linting (Offline)
 
 All unit and API tests mock HTTP and LLM calls so they run offline without API keys:
 
 ```bash
+ruff check .
 python -m pytest -v
 ```
 

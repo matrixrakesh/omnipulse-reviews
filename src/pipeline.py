@@ -6,7 +6,19 @@ import json
 import logging
 import time
 from datetime import datetime, timezone
-from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, ParamSpec, Protocol, Tuple, TypeVar
+from typing import (
+    Any,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    ParamSpec,
+    Protocol,
+    Tuple,
+    TypeVar,
+)
 
 import httpx
 import openai
@@ -127,13 +139,53 @@ def deduplicate_reviews(
     return new_reviews, batch_duplicates + store_duplicates
 
 
-def _strict_insight_schema() -> Dict[str, Any]:
-    schema = ReviewInsight.model_json_schema()
-    schema["additionalProperties"] = False
-    properties = schema.get("properties", {})
-    if properties:
-        schema["required"] = list(properties.keys())
-    return schema
+def _enforce_strict_schema(node: Any) -> Any:
+    if isinstance(node, list):
+        return [_enforce_strict_schema(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+
+    result = {key: _enforce_strict_schema(val) for key, val in node.items()}
+
+    properties = result.get("properties")
+    if isinstance(properties, dict):
+        result["additionalProperties"] = False
+        result["required"] = list(properties.keys())
+    elif result.get("type") == "object":
+        result["additionalProperties"] = False
+
+    return result
+
+
+def _strict_insight_schema(schema: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    base = ReviewInsight.model_json_schema() if schema is None else schema
+    return _enforce_strict_schema(base)
+
+
+def _log_token_usage(operation: str, model: str, usage: Any) -> None:
+    if usage is None:
+        return
+    if isinstance(usage, dict):
+        prompt_tokens = usage.get("prompt_tokens")
+        completion_tokens = usage.get("completion_tokens")
+        total_tokens = usage.get("total_tokens")
+    else:
+        prompt_tokens = getattr(usage, "prompt_tokens", None)
+        completion_tokens = getattr(usage, "completion_tokens", None)
+        total_tokens = getattr(usage, "total_tokens", None)
+
+    if prompt_tokens is None and completion_tokens is None and total_tokens is None:
+        return
+
+    payload: Dict[str, Any] = {
+        "event": "llm_usage",
+        "operation": operation,
+        "model": model,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total_tokens,
+    }
+    telemetry_logger.info(json.dumps(payload), extra=payload)
 
 
 def _format_review_prompt(review: RawReview) -> str:
@@ -152,6 +204,10 @@ class LLMClient(Protocol):
     """Provider-agnostic LLM client interface."""
 
     model: str
+
+    async def aclose(self) -> None:
+        """Close the underlying async HTTP/OpenAI client cleanly."""
+        await self._client.close()
 
     async def classify_review(self, review: RawReview) -> ReviewInsight:
         ...
@@ -200,6 +256,10 @@ class OpenAICompatibleLLMClient:
             timeout=settings.llm_timeout_seconds,
         )
 
+    async def aclose(self) -> None:
+        """Close the underlying async HTTP/OpenAI client cleanly."""
+        await self._client.close()
+
     async def classify_review(self, review: RawReview) -> ReviewInsight:
         messages = [
             {"role": "system", "content": _CLASSIFY_SYSTEM_PROMPT},
@@ -238,6 +298,7 @@ class OpenAICompatibleLLMClient:
                 response_format={"type": "json_object"},
             )
 
+        _log_token_usage("classify_review", self.model, getattr(response, "usage", None))
         content = response.choices[0].message.content or ""
         return ReviewInsight.model_validate_json(content)
 
@@ -286,6 +347,7 @@ class OpenAICompatibleLLMClient:
             stream=True,
         )
         async for chunk in stream:
+            _log_token_usage("stream_summary", self.model, getattr(chunk, "usage", None))
             if not chunk.choices:
                 continue
             delta = chunk.choices[0].delta
@@ -389,15 +451,19 @@ async def _classify_one(
                         else ReviewInsight.model_validate(raw_insight)
                     )
             latency_ms = round((time.perf_counter() - start) * 1000, 3)
+            now = _utc_now_iso()
             analyzed = AnalyzedReview(
                 review=review,
                 insight=insight,
                 latency_ms=latency_ms,
                 model=llm_client.model,
-                analyzed_at=_utc_now_iso(),
+                analyzed_at=now,
+                updated_at=now,
             )
             return analyzed, None
         except (ValidationError, json.JSONDecodeError, Exception) as exc:
+            error_msg = str(exc)[:500]
+            now = _utc_now_iso()
             logger.warning(
                 "Review routed to DLQ",
                 extra={
@@ -411,9 +477,11 @@ async def _classify_one(
             dlq_record = DeadLetterRecord(
                 review=review,
                 error_type=type(exc).__name__,
-                error_message=str(exc)[:500],
+                error_message=error_msg,
+                last_error=error_msg,
                 attempts=max(attempts, 1),
-                failed_at=_utc_now_iso(),
+                failed_at=now,
+                updated_at=now,
             )
             return None, dlq_record
 

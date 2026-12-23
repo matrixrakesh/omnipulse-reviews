@@ -57,6 +57,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        aclose_fn = getattr(llm_client, "aclose", None)
+        if callable(aclose_fn):
+            await aclose_fn()
         close_fn = getattr(store, "close", None)
         if callable(close_fn):
             close_fn()
@@ -221,6 +224,7 @@ async def analyze(
 
 @app.get("/summary/stream")
 async def summary_stream(
+    request: Request,
     source: Optional[str] = Query(default=None),
     store: ReviewStore = Depends(get_store),
     llm_client: Optional[LLMClient] = Depends(get_llm_client),
@@ -233,7 +237,7 @@ async def summary_stream(
         )
 
     insights = store.list_insights(source=source)
-    dlq = store.list_dlq()
+    dlq = store.list_dlq(include_resolved=False)
     if source is not None:
         dlq = [record for record in dlq if record.review.source == source]
     metrics = aggregate_insights(insights, dlq=dlq)
@@ -241,7 +245,13 @@ async def summary_stream(
     async def event_generator() -> AsyncIterator[str]:
         try:
             async for chunk in stream_manager_summary(metrics, insights, llm_client):
+                if await request.is_disconnected():
+                    logger.info("SSE client disconnected during summary stream")
+                    return
                 yield _sse_event("chunk", {"text": chunk})
+            if await request.is_disconnected():
+                logger.info("SSE client disconnected before done event")
+                return
             yield _sse_event(
                 "done",
                 {

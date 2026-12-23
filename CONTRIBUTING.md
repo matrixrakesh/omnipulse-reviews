@@ -2,10 +2,27 @@
 
 Thank you for contributing to `omnipulse-reviews`.
 
+## Setup
+
+Follow [INSTALL.md](INSTALL.md) to set up a Python virtual environment, install dependencies, and configure `.env`.
+
 ## Workflow
 
 1. Fork the repository and create a feature branch (`git checkout -b feat/your-feature`).
 2. Keep platform-specific ingestion logic isolated inside `src/adapters/`.
-3. Ensure every adapter returns a list of `RawReview` Pydantic objects.
-4. Use type hints and `async`/`await` for all network I/O.
-5. Open a pull request with a concise description of your change.
+3. Ensure every adapter returns `list[RawReview]` and uses `async`/`await` for network I/O (wrap blocking libraries with `asyncio.to_thread`).
+4. Keep prompts, schemas, and tests **domain-agnostic** (do not hardcode a single company or vertical).
+5. Preserve backward compatibility on `RawReview` and `ReviewInsight` (prefer additive optional fields).
+6. Never commit `.env` files, real API keys, or local SQLite databases.
+7. Add offline unit tests mocking HTTP and LLM calls under `tests/`.
+
+## Checks Before Opening a PR
+
+CI (`.github/workflows/ci.yml`) runs both linting and offline tests on Python 3.12:
+
+```bash
+ruff check .
+python -m pytest -v
+```
+
+Open a pull request with a concise summary of your change and test results.

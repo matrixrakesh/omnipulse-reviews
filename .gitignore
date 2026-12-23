@@ -10,14 +10,19 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 .pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 
-# Runtime data
+# Runtime data & logs
 data/
 *.db
 *.db-wal
 *.db-shm
+*.log
 
 # OS / editor
 .DS_Store
 .vscode/
 .idea/
+*.swp

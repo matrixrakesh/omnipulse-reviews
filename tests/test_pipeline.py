@@ -198,3 +198,96 @@ async def test_openai_compatible_client_config_and_fallback(sample_reviews, monk
     assert mock_create.call_args_list[0].kwargs["response_format"]["type"] == "json_schema"
     assert mock_create.call_args_list[1].kwargs["response_format"]["type"] == "json_object"
 
+
+def test_strict_insight_schema_is_recursive():
+    from src.pipeline import _strict_insight_schema
+
+    nested_schema = {
+        "type": "object",
+        "properties": {
+            "meta": {"$ref": "#/$defs/Meta"},
+            "items": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "label": {"type": "string"},
+                        "optional_note": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                    },
+                },
+            },
+        },
+        "$defs": {
+            "Meta": {
+                "type": "object",
+                "properties": {
+                    "tag": {"type": "string"},
+                    "extra": {
+                        "anyOf": [
+                            {
+                                "type": "object",
+                                "properties": {"key": {"type": "string"}},
+                            },
+                            {"type": "null"},
+                        ]
+                    },
+                },
+            }
+        },
+    }
+
+    strict = _strict_insight_schema(nested_schema)
+    assert strict["additionalProperties"] is False
+    assert set(strict["required"]) == {"meta", "items"}
+    assert strict["properties"]["items"]["items"]["additionalProperties"] is False
+    assert set(strict["properties"]["items"]["items"]["required"]) == {"label", "optional_note"}
+    assert strict["$defs"]["Meta"]["additionalProperties"] is False
+    assert set(strict["$defs"]["Meta"]["required"]) == {"tag", "extra"}
+    anyof_obj = strict["$defs"]["Meta"]["properties"]["extra"]["anyOf"][0]
+    assert anyof_obj["additionalProperties"] is False
+    assert anyof_obj["required"] == ["key"]
+
+
+@pytest.mark.asyncio
+async def test_client_aclose_and_token_usage_logging(sample_reviews, monkeypatch, caplog):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from src.pipeline import OpenAICompatibleLLMClient
+
+    client = OpenAICompatibleLLMClient(api_key="test-key", model="test-model")
+    ok_json = json.dumps(
+        {
+            "sentiment": "positive",
+            "issues": ["none"],
+            "urgency": "low",
+            "requires_followup": False,
+            "actionable_summary": "Usage logged cleanly.",
+        }
+    )
+    ok_response = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=ok_json))],
+        usage=SimpleNamespace(prompt_tokens=120, completion_tokens=30, total_tokens=150),
+    )
+    monkeypatch.setattr(client._client.chat.completions, "create", AsyncMock(return_value=ok_response))
+
+    with caplog.at_level(logging.INFO, logger="omnipulse.telemetry"):
+        insight = await client.classify_review(sample_reviews[1])
+
+    assert insight.sentiment == "positive"
+    usage_logs = [
+        json.loads(rec.message)
+        for rec in caplog.records
+        if rec.name == "omnipulse.telemetry" and "llm_usage" in rec.message
+    ]
+    assert len(usage_logs) == 1
+    assert usage_logs[0]["prompt_tokens"] == 120
+    assert usage_logs[0]["completion_tokens"] == 30
+    assert usage_logs[0]["total_tokens"] == 150
+
+    mock_close = AsyncMock()
+    monkeypatch.setattr(client._client, "close", mock_close)
+    await client.aclose()
+    mock_close.assert_awaited_once()
+
+

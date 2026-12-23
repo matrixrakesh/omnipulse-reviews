@@ -158,3 +158,45 @@ async def test_analyze_and_sse_stream(api_settings: Settings, memory_store: InMe
     assert "".join(e[1]["text"] for e in events if e[0] == "chunk") == "Two reviews analyzed. One urgent issue."
     assert events[-1][1]["analyzed_count"] == 2
     assert events[-1][1]["dlq_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_lifespan_awaits_llm_client_aclose():
+    from src.main import lifespan
+
+    fake_llm = FakeLLMClient()
+    fake_llm.aclose = AsyncMock()  # type: ignore[attr-defined]
+    fake_store = InMemoryReviewStore()
+
+    with (
+        patch("src.main.create_store", return_value=fake_store),
+        patch("src.main.OpenAICompatibleLLMClient.from_settings", return_value=fake_llm),
+    ):
+        async with lifespan(app):
+            pass
+
+    fake_llm.aclose.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_summary_stream_stops_when_client_disconnects(memory_store: InMemoryReviewStore):
+    from src.main import summary_stream
+
+    fake_llm = FakeLLMClient(summary_chunks=["first ", "second ", "third"])
+    calls = {"count": 0}
+
+    class FakeRequest:
+        async def is_disconnected(self) -> bool:
+            calls["count"] += 1
+            return calls["count"] >= 2
+
+    response = await summary_stream(
+        request=FakeRequest(),  # type: ignore[arg-type]
+        source=None,
+        store=memory_store,
+        llm_client=fake_llm,
+    )
+    emitted = [chunk async for chunk in response.body_iterator]
+    assert len(emitted) == 1
+    assert "first " in emitted[0]
+
