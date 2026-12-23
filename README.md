@@ -91,7 +91,7 @@ Interactive Swagger docs: `http://127.0.0.1:8000/docs`
 ### API Endpoints
 
 - `GET /health` — Service status, active store backend, provider/model config (no secrets), and stored record counts.
-- `POST /ingest` — Fetches reviews from an adapter (`apple_appstore`, `google_play`, or `csv`), normalizes to `RawReview`, and deduplicates by `(source, review_id)`.
+- `POST /ingest` — Fetches reviews from an adapter (`apple_appstore`, `google_play`, or `csv`), validates strictly via discriminated Pydantic v2 request schemas (`extra="forbid"`, returning `422` on invalid/unknown fields), normalizes to `RawReview`, and deduplicates by `(source, review_id)`.
 - `POST /analyze` — Runs bounded async LLM classification with retries and DLQ isolation, returning aggregated metrics, insights, and DLQ records.
 - `GET /summary/stream` — Streams a stakeholder summary via Server-Sent Events (SSE) with disconnect handling.
 

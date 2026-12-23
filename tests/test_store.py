@@ -224,3 +224,24 @@ def test_store_abc_contract(tmp_path: Path):
         assert isinstance(sql, BaseReviewStore)
     finally:
         sql.close()
+
+
+def test_sqlite_raises_validation_error_on_corrupted_json(tmp_path: Path):
+    from pydantic import ValidationError
+
+    db_path = tmp_path / "corrupt.db"
+    store = SQLiteReviewStore(db_path)
+    try:
+        review = _make_review("csv", "bad-json-1")
+        store.save_insights([_make_insight(review, "Valid initially", "2026-12-01T10:00:00+00:00")])
+
+        conn = sqlite3.connect(db_path)
+        conn.execute("UPDATE insights SET insight_json = ? WHERE review_id = ?", ("{bad json", "bad-json-1"))
+        conn.commit()
+        conn.close()
+
+        with pytest.raises(ValidationError):
+            store.list_insights()
+    finally:
+        store.close()
+

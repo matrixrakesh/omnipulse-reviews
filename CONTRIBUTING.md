@@ -12,7 +12,7 @@ Follow [INSTALL.md](INSTALL.md) to set up a Python virtual environment, install 
 2. Keep platform-specific ingestion logic isolated inside `src/adapters/` by subclassing `BaseReviewAdapter` and registering in `build_default_registry()`.
 3. Ensure every adapter returns `list[RawReview]` and uses `async`/`await` for network I/O (wrap blocking libraries with `asyncio.to_thread`).
 4. Keep prompts, schemas, and tests **domain-agnostic** (do not hardcode a single company or vertical).
-5. Preserve backward compatibility on `RawReview` and `ReviewInsight` (prefer additive optional fields).
+5. Use Pydantic v2 idioms only (`ConfigDict`, `@field_validator`, `@model_validator`, `model_validate`, `model_validate_json`, `model_dump_json`), set `extra="forbid"` on API request models, and preserve backward compatibility on `RawReview` and `ReviewInsight`.
 6. Never commit `.env` files, real API keys, or local SQLite databases.
 7. Add offline unit tests mocking HTTP and LLM calls under `tests/`.
 

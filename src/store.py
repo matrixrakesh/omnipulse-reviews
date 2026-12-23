@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import sqlite3
 import threading
 from abc import ABC, abstractmethod
@@ -457,8 +456,8 @@ class SQLiteReviewStore(BaseReviewStore):
 
         return [
             AnalyzedReview(
-                review=RawReview.model_validate(json.loads(row["review_json"])),
-                insight=ReviewInsight.model_validate(json.loads(row["insight_json"])),
+                review=RawReview.model_validate_json(row["review_json"]),
+                insight=ReviewInsight.model_validate_json(row["insight_json"]),
                 latency_ms=row["latency_ms"],
                 model=row["model"],
                 analyzed_at=row["analyzed_at"],
@@ -523,7 +522,7 @@ class SQLiteReviewStore(BaseReviewStore):
 
         return [
             DeadLetterRecord(
-                review=RawReview.model_validate(json.loads(row["review_json"])),
+                review=RawReview.model_validate_json(row["review_json"]),
                 error_type=row["error_type"],
                 error_message=row["error_message"],
                 last_error=row["last_error"],

@@ -321,4 +321,28 @@ async def test_review_pipeline_class_directly(sample_reviews, memory_store):
     assert "".join(chunks) == "Pipeline summary."
 
 
+@pytest.mark.asyncio
+async def test_insight_validation_conflict_routes_to_dlq(sample_reviews, memory_store):
+    from src.pipeline import ReviewPipeline
+
+    def conflicting_handler(review: RawReview) -> ReviewInsight:
+        if review.review_id == "r-2":
+            return ReviewInsight(
+                sentiment="negative",
+                issues=["none", "pricing"],
+                urgency="low",
+                requires_followup=False,
+                actionable_summary="Conflicting issues.",
+            )
+        return FakeLLMClient._default_handler(review)
+
+    pipeline = ReviewPipeline(llm_client=FakeLLMClient(handler=conflicting_handler), store=memory_store)
+    result = await pipeline.analyze_reviews(sample_reviews)
+    assert result.metrics.analyzed_count == 2
+    assert result.metrics.dlq_count == 1
+    assert result.dlq[0].review.review_id == "r-2"
+    assert result.dlq[0].error_type == ValidationError.__name__
+
+
+
 

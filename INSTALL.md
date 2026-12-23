@@ -109,9 +109,10 @@ LLM_MAX_CONCURRENCY=5      # Bound concurrent LLM calls (avoid HTTP 429)
 LLM_TIMEOUT_SECONDS=30.0
 LLM_MAX_RETRIES=3
 STORE_BACKEND=sqlite       # sqlite | memory
-SQLITE_PATH=data/omnipulse.db
-LOG_LEVEL=INFO
+SQLITE_PATH=data/omnipulse.db  # Required non-empty when STORE_BACKEND=sqlite
+LOG_LEVEL=INFO             # DEBUG | INFO | WARNING | ERROR | CRITICAL
 ```
+*(When set, `LLM_BASE_URL` must start with `http://` or `https://`; blank optional values are normalized to `None`.)*
 
 ---
 

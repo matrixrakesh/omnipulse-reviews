@@ -4,18 +4,24 @@ import asyncio
 import csv
 import hashlib
 import io
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from pydantic import ValidationError
+
 from src.adapters.base import BaseReviewAdapter
-from src.schemas import RawReview
+from src.schemas import CsvIngestParams, RawReview
+
+logger = logging.getLogger("omnipulse.adapters.csv")
 
 
 class CsvReviewAdapter(BaseReviewAdapter):
     """Loads and normalizes generic CSV reviews with alias matching and fallback IDs."""
 
     source_name = "csv"
+    params_model = CsvIngestParams
 
     DEFAULT_ALIASES: Dict[str, Tuple[str, ...]] = {
         "review_id": ("review_id", "id", "reviewid"),
@@ -24,6 +30,9 @@ class CsvReviewAdapter(BaseReviewAdapter):
         "text": ("text", "review", "content", "comment", "body", "feedback"),
         "timestamp": ("timestamp", "date", "created_at", "updated_at", "at"),
     }
+
+    def __init__(self) -> None:
+        self.last_skipped_rows: List[Dict[str, Any]] = []
 
     @classmethod
     def _resolve_columns(
@@ -71,16 +80,17 @@ class CsvReviewAdapter(BaseReviewAdapter):
     def _read_text(path: Path, encoding: str) -> str:
         return path.read_text(encoding=encoding)
 
-    def parse(
+    def parse_with_report(
         self,
         content: str,
         source: str = "csv",
         column_map: Optional[Dict[str, str]] = None,
-    ) -> List[RawReview]:
-        """Parse raw CSV text into normalized `RawReview` objects."""
+    ) -> Tuple[List[RawReview], List[Dict[str, Any]]]:
+        """Parse CSV text into normalized RawReview objects and collect skipped invalid rows."""
+        self.last_skipped_rows = []
         reader = csv.DictReader(io.StringIO(content.lstrip("\ufeff")))
         if not reader.fieldnames:
-            return []
+            return [], []
 
         cols = self._resolve_columns(list(reader.fieldnames), column_map)
         text_col = cols["text"]
@@ -91,11 +101,13 @@ class CsvReviewAdapter(BaseReviewAdapter):
             )
 
         reviews: List[RawReview] = []
+        skipped: List[Dict[str, Any]] = []
         default_ts = datetime.now(timezone.utc).isoformat()
 
-        for row in reader:
+        for row_num, row in enumerate(reader, start=2):
             text = str(row.get(text_col) or "").strip()
             if not text:
+                skipped.append({"row": row_num, "reason": "empty text"})
                 continue
 
             author_col = cols["author"]
@@ -114,17 +126,38 @@ class CsvReviewAdapter(BaseReviewAdapter):
             rating_col = cols["rating"]
             rating = self._parse_rating(row.get(rating_col)) if rating_col else None
 
-            reviews.append(
-                RawReview(
-                    source=source,
-                    review_id=review_id,
-                    author=author,
-                    rating=rating,
-                    text=text,
-                    timestamp=timestamp,
+            try:
+                reviews.append(
+                    RawReview(
+                        source=source,
+                        review_id=review_id,
+                        author=author,
+                        rating=rating,
+                        text=text,
+                        timestamp=timestamp,
+                    )
                 )
-            )
+            except ValidationError as exc:
+                skipped.append({"row": row_num, "reason": str(exc)})
+                continue
 
+        self.last_skipped_rows = skipped
+        if skipped:
+            logger.warning(
+                "Skipped %d invalid CSV row(s)",
+                len(skipped),
+                extra={"source": source, "skipped_count": len(skipped)},
+            )
+        return reviews, skipped
+
+    def parse(
+        self,
+        content: str,
+        source: str = "csv",
+        column_map: Optional[Dict[str, str]] = None,
+    ) -> List[RawReview]:
+        """Parse raw CSV text into normalized `RawReview` objects."""
+        reviews, _ = self.parse_with_report(content, source=source, column_map=column_map)
         return reviews
 
     async def load_file(
@@ -140,24 +173,19 @@ class CsvReviewAdapter(BaseReviewAdapter):
         return self.parse(content, source=source, column_map=column_map)
 
     async def fetch(self, **params: Any) -> List[RawReview]:
-        csv_content = params.get("csv_content")
-        file_path = params.get("file_path")
-        source_label = str(params.get("source_label", self.source_name))
-        column_map = params.get("column_map")
-        if column_map is not None and not isinstance(column_map, dict):
-            raise ValueError("params.column_map must be a JSON object.")
-
-        if csv_content is not None:
-            return self.parse(str(csv_content), source=source_label, column_map=column_map)
-        if file_path is not None:
-            encoding = str(params.get("encoding", "utf-8"))
-            return await self.load_file(
-                file_path=str(file_path),
-                source=source_label,
-                column_map=column_map,
-                encoding=encoding,
+        validated: CsvIngestParams = self.validate_params(params)
+        if validated.csv_content is not None:
+            return self.parse(
+                validated.csv_content,
+                source=validated.source_label,
+                column_map=validated.column_map,
             )
-        raise ValueError("CSV ingestion requires params.csv_content or params.file_path.")
+        return await self.load_file(
+            file_path=str(validated.file_path),
+            source=validated.source_label,
+            column_map=validated.column_map,
+            encoding=validated.encoding,
+        )
 
 
 def parse_csv_reviews(

@@ -243,12 +243,57 @@ async def test_adapter_subclasses_and_registry():
     with pytest.raises(ValueError, match="Unsupported source"):
         custom.get("unknown")
 
-    with pytest.raises(ValueError, match="app_id is required"):
+    with pytest.raises(ValueError, match="app_id"):
         await AppStoreAdapter().fetch()
 
-    with pytest.raises(ValueError, match="app_id is required"):
+    with pytest.raises(ValueError, match="app_id"):
         await PlayStoreAdapter().fetch()
 
     with pytest.raises(ValueError, match="csv_content or params.file_path"):
         await CsvReviewAdapter().fetch()
+
+
+@pytest.mark.asyncio
+async def test_playstore_skips_malformed_and_csv_reports_skipped(monkeypatch):
+    from src.adapters import CsvReviewAdapter
+
+    fake_module = types.ModuleType("google_play_scraper")
+
+    class FakeSort:
+        NEWEST = "NEWEST"
+        MOST_RELEVANT = "MOST_RELEVANT"
+        RATING = "RATING"
+
+    def fake_reviews(app_id, lang, country, sort, count):
+        return (
+            [
+                "not-a-dict",
+                {"userName": "NoId", "content": "Missing id"},
+                {"reviewId": "gp-empty", "userName": "Blank", "content": "   "},
+                {"reviewId": "gp-ok", "userName": "Dana", "score": 5, "content": "Solid!", "at": None},
+            ],
+            None,
+        )
+
+    fake_module.Sort = FakeSort  # type: ignore[attr-defined]
+    fake_module.reviews = fake_reviews  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "google_play_scraper", fake_module)
+
+    ps_reviews = await fetch_playstore_reviews("com.example.app")
+    assert len(ps_reviews) == 1
+    assert ps_reviews[0].review_id == "gp-ok"
+
+    csv_adapter = CsvReviewAdapter()
+    reviews, skipped = csv_adapter.parse_with_report(
+        "review_id,text\n"
+        "1,Valid row\n"
+        "2,   \n"
+        "3,Another valid row\n"
+    )
+    assert len(reviews) == 2
+    assert len(skipped) == 1
+    assert skipped[0]["row"] == 3
+    assert skipped[0]["reason"] == "empty text"
+    assert csv_adapter.last_skipped_rows == skipped
+
 

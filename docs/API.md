@@ -82,8 +82,8 @@ curl -X POST http://127.0.0.1:8000/ingest \
 ```
 
 **Error Responses:**
-- `400 Bad Request` — missing/invalid `params`, missing CSV text column, or file not found.
-- `422 Unprocessable Entity` — unsupported `source` or invalid request body schema.
+- `422 Unprocessable Entity` — unsupported `source`, missing/invalid `params` (e.g., missing `app_id`, empty CSV input, `count` out of `1..1000`), or unknown extra fields (`extra="forbid"`).
+- `400 Bad Request` — runtime adapter errors (e.g., missing CSV text column or unreadable `file_path`).
 - `502 Bad Gateway` — upstream HTTP or scraper failure.
 
 ---
@@ -125,7 +125,7 @@ Runs bounded async LLM classification (`asyncio.Semaphore` + `tenacity` retries)
 
 **Error Responses:**
 - `503 Service Unavailable` — no LLM API key configured.
-- `422 Unprocessable Entity` — invalid request schema (e.g., `limit` out of `1..1000`).
+- `422 Unprocessable Entity` — invalid request schema (e.g., `limit` out of `1..1000` or unknown extra fields).
 
 ---
 
@@ -141,7 +141,7 @@ Streams a concise stakeholder summary generated from stored insights using **Ser
 curl -N "http://127.0.0.1:8000/summary/stream?source=csv"
 ```
 
-**SSE Events:**
+**SSE Events (serialized via typed `SseChunkEvent`, `SseDoneEvent`, and `SseErrorEvent` models):**
 - `event: chunk` — partial summary text:
   ```text
   event: chunk

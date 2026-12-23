@@ -1,52 +1,82 @@
 from __future__ import annotations
 
+import logging
 from typing import Any, List, Optional
 
 import httpx
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from src.adapters.base import BaseReviewAdapter
-from src.schemas import RawReview
+from src.schemas import AppStoreIngestParams, RawReview
+
+logger = logging.getLogger("omnipulse.adapters.appstore")
+
+
+class _AppStoreLabel(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    label: str = Field(..., min_length=1)
+
+    @field_validator("label", mode="before")
+    @classmethod
+    def _clean_label(cls, value: Any) -> str:
+        if value is None:
+            raise ValueError("label cannot be None")
+        return str(value).strip()
+
+
+class _AppStoreAuthor(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    name: Optional[_AppStoreLabel] = None
+
+
+class _AppStoreEntry(BaseModel):
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    id: _AppStoreLabel
+    author: Optional[_AppStoreAuthor] = None
+    rating: _AppStoreLabel = Field(alias="im:rating")
+    content: _AppStoreLabel
+    updated: _AppStoreLabel
+
+    @property
+    def numeric_rating(self) -> int:
+        parsed = int(self.rating.label)
+        if not (1 <= parsed <= 5):
+            raise ValueError("rating out of range 1..5")
+        return parsed
+
+    @property
+    def author_name(self) -> str:
+        if self.author and self.author.name:
+            return self.author.name.label
+        return "Anonymous"
+
+    def to_raw_review(self, source: str) -> RawReview:
+        return RawReview(
+            source=source,
+            review_id=self.id.label,
+            author=self.author_name,
+            rating=self.numeric_rating,
+            text=self.content.label,
+            timestamp=self.updated.label,
+        )
 
 
 class AppStoreAdapter(BaseReviewAdapter):
     """Fetches customer reviews from the public Apple App Store RSS JSON feed."""
 
     source_name = "apple_appstore"
-
-    @staticmethod
-    def _get_nested_label(entry: dict[str, Any], *keys: str) -> Optional[str]:
-        current: Any = entry
-        for key in keys:
-            if not isinstance(current, dict):
-                return None
-            current = current.get(key)
-        if current is None:
-            return None
-        text = str(current).strip()
-        return text or None
-
-    @staticmethod
-    def _parse_rating(raw_rating: Optional[str]) -> Optional[int]:
-        if raw_rating is None:
-            return None
-        try:
-            rating = int(raw_rating)
-        except (TypeError, ValueError):
-            return None
-        return rating if 1 <= rating <= 5 else None
+    params_model = AppStoreIngestParams
 
     async def fetch(self, **params: Any) -> List[RawReview]:
-        app_id = params.get("app_id")
-        if not app_id:
-            raise ValueError("params.app_id is required for apple_appstore ingestion.")
-        country = str(params.get("country", "in"))
-        timeout = float(params.get("timeout", 10.0))
-
+        validated: AppStoreIngestParams = self.validate_params(params)
         url = (
-            f"https://itunes.apple.com/{country}/rss/customerreviews/"
-            f"id={app_id}/sortBy=mostRecent/json"
+            f"https://itunes.apple.com/{validated.country}/rss/customerreviews/"
+            f"id={validated.app_id}/sortBy=mostRecent/json"
         )
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(timeout=validated.timeout) as client:
             response = await client.get(url)
             response.raise_for_status()
             payload = response.json()
@@ -62,29 +92,15 @@ class AppStoreAdapter(BaseReviewAdapter):
         for entry in entries:
             if not isinstance(entry, dict):
                 continue
-
-            # First entry in the RSS feed can be app metadata instead of a review
-            rating = self._parse_rating(self._get_nested_label(entry, "im:rating", "label"))
-            if rating is None:
+            # First entry in the RSS feed can be app metadata without im:rating
+            if "im:rating" not in entry:
                 continue
-
-            review_id = self._get_nested_label(entry, "id", "label")
-            text = self._get_nested_label(entry, "content", "label")
-            timestamp = self._get_nested_label(entry, "updated", "label")
-            if not review_id or not text or not timestamp:
+            try:
+                parsed = _AppStoreEntry.model_validate(entry)
+                reviews.append(parsed.to_raw_review(self.source_name))
+            except (ValidationError, ValueError):
+                logger.warning("Skipping malformed App Store RSS entry")
                 continue
-
-            author = self._get_nested_label(entry, "author", "name", "label") or "Anonymous"
-            reviews.append(
-                RawReview(
-                    source=self.source_name,
-                    review_id=review_id,
-                    author=author,
-                    rating=rating,
-                    text=text,
-                    timestamp=timestamp,
-                )
-            )
 
         return reviews
 

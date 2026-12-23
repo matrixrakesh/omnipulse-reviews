@@ -19,29 +19,32 @@ flowchart LR
     M --> S["FastAPI + SSE\n/health /ingest /analyze /summary/stream"]
 ```
 
-## 1. Canonical Data Layer (`src/schemas.py`)
-All platform adapters normalize incoming feedback into `RawReview`. Downstream LLM analysis never depends on source-specific payloads.
+## 1. Canonical Data Layer & Validation (`src/schemas.py`, `src/config.py`)
+All platform adapters normalize incoming feedback into `RawReview`. Downstream LLM analysis never depends on source-specific payloads. Pydantic v2 validation is enforced consistently across boundaries (`ConfigDict`, `@field_validator`, `@model_validator`, `model_validate_json`, `model_dump_json`):
+- **Strict request models:** `IngestRequest` is a discriminated union (`AppStoreIngestRequest | PlayStoreIngestRequest | CsvIngestRequest` on `source`) with `extra="forbid"` on request and param models (`AppStoreIngestParams`, `PlayStoreIngestParams`, `CsvIngestParams`, `AnalyzeRequest`). Unknown fields and invalid parameters fail fast with HTTP `422`.
+- **Configuration (`Settings`):** normalizes blank env values to `None`, validates `LLM_BASE_URL` uses `http://` or `https://`, validates `LOG_LEVEL`, and requires non-empty `SQLITE_PATH` when `STORE_BACKEND=sqlite`.
+- **Typed telemetry & SSE models:** `PipelineConfig`, `TimerTelemetryEvent`, `TokenUsageEvent`, `SseChunkEvent`, `SseDoneEvent`, and `SseErrorEvent`.
 
 Core extraction output (`ReviewInsight`):
 - `sentiment`: `positive` | `negative` | `neutral`
-- `issues`: multi-label list (`delivery`, `quality`, `pricing`, `usability`, `performance`, `support`, `missing_feature_or_item`, `none`)
+- `issues`: deduplicated multi-label list (`delivery`, `quality`, `pricing`, `usability`, `performance`, `support`, `missing_feature_or_item`, `none`). `"none"` cannot be combined with other issue categories; empty lists (`[]`) are allowed.
 - `urgency`: `high` | `medium` | `low`
 - `requires_followup`: boolean flag
-- `actionable_summary`: concise one-sentence summary (`max_length=180`)
+- `actionable_summary`: concise non-blank one-sentence summary (`max_length=180`)
 
 ## 2. Deduplication & Persistence (`src/store.py`)
 `InMemoryReviewStore` and `SQLiteReviewStore` (WAL mode with automatic legacy schema migration) inherit from `BaseReviewStore(ABC)` (`ReviewStore` alias preserved for typing compatibility):
 - **Reviews:** deduplicated by composite key `(source, review_id)`.
-- **Insights:** upserted by `(source, review_id)` with `updated_at` (ISO-8601 UTC) and queried deterministically via `ORDER BY updated_at DESC`.
+- **Insights:** upserted by `(source, review_id)` with `updated_at` (ISO-8601 UTC), validated directly via `model_validate_json()` on SQLite reads, and queried deterministically via `ORDER BY updated_at DESC`.
 - **Dead Letter Queue (DLQ):** deduplicated by `(source, review_id)` via upsert that accumulates `attempts`, records `last_error` and `updated_at`, preserves `failed_at`, and automatically sets `resolved_at` when a later analysis succeeds.
 
 ## 3. Adapters & Registry (`src/adapters/`)
-- `BaseReviewAdapter(ABC)` (`src/adapters/base.py`) defines `source_name` and `async def fetch(**params) -> list[RawReview]`.
-- Concrete subclasses: `AppStoreAdapter`, `PlayStoreAdapter`, and `CsvReviewAdapter` (with module-level wrapper functions preserved for backward compatibility).
+- `BaseReviewAdapter(ABC)` (`src/adapters/base.py`) defines `source_name`, optional `params_model`, `validate_params()`, and `async def fetch(**params) -> list[RawReview]`.
+- Concrete subclasses: `AppStoreAdapter` (internal `_AppStoreEntry` model), `PlayStoreAdapter` (internal `_PlayStoreItem` model), and `CsvReviewAdapter` (row-level `RawReview` validation with `parse_with_report()` and `last_skipped_rows`). Module-level wrapper functions are preserved for backward compatibility.
 - `AdapterRegistry` (`src/adapters/registry.py`) maps canonical source names to adapter instances so `POST /ingest` dispatches dynamically without `if/elif` chains.
 
 ## 4. Pipeline & LLM Abstraction (`src/pipeline.py`)
-- **`ReviewPipeline`** encapsulates deduplication (`deduplicate_in_batch`, `deduplicate_reviews`), bounded async classification (`_classify_one`, `analyze_reviews`), metric aggregation (`@staticmethod aggregate_insights`), and summary streaming (`stream_manager_summary`). Module-level wrapper functions delegate to `ReviewPipeline`.
+- **`ReviewPipeline`** validates tuning via `PipelineConfig` and encapsulates deduplication (`deduplicate_in_batch`, `deduplicate_reviews`), bounded async classification (`_classify_one`, `analyze_reviews`), metric aggregation (`@staticmethod aggregate_insights`), and summary streaming (`stream_manager_summary`). Module-level wrapper functions delegate to `ReviewPipeline`.
 - **Bounded concurrency:** `asyncio.Semaphore` caps in-flight outbound LLM requests to stay within rate limits.
 - **Retries:** `tenacity.AsyncRetrying` applies exponential backoff with jitter only for transient network/429/5xx errors.
 - **Schema enforcement:** `_strict_insight_schema()` recursively enforces `additionalProperties: False` and complete `required` lists across nested objects, arrays, `anyOf`, and `$defs`. If a provider rejects `json_schema`, `OpenAICompatibleLLMClient` falls back to `json_object` mode with strict Pydantic validation.
@@ -52,4 +55,4 @@ Core extraction output (`ReviewInsight`):
 ## 5. API & Streaming Lifecycle (`src/main.py`)
 - FastAPI `lifespan` initializes `Settings`, `BaseReviewStore`, `AdapterRegistry`, optional `OpenAICompatibleLLMClient`, and `ReviewPipeline` on `app.state`, and cleanly awaits `llm_client.aclose()` before closing the store on shutdown.
 - Dependencies (`get_settings`, `get_store`, `get_adapter_registry`, `get_llm_client`, `get_pipeline`) are injected via `Depends(...)` so endpoints stay thin and easy to override in tests.
-- `GET /summary/stream` streams Server-Sent Events (`chunk`, `done`, `error`) and polls `request.is_disconnected()` to stop generation early when a client closes the connection.
+- `GET /summary/stream` streams typed Server-Sent Events (`SseChunkEvent`, `SseDoneEvent`, `SseErrorEvent` serialized via `model_dump_json()`) and polls `request.is_disconnected()` to stop generation early when a client closes the connection.

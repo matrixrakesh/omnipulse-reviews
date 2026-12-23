@@ -1,13 +1,13 @@
 from __future__ import annotations
 
-import json
 import logging
 from contextlib import asynccontextmanager
-from typing import AsyncIterator, Dict, Optional
+from typing import AsyncIterator, Optional
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, ValidationError
 
 from src.adapters import AdapterRegistry, build_default_registry
 from src.config import Settings
@@ -18,6 +18,9 @@ from src.schemas import (
     HealthResponse,
     IngestionResult,
     IngestRequest,
+    SseChunkEvent,
+    SseDoneEvent,
+    SseErrorEvent,
 )
 from src.store import BaseReviewStore, create_store
 
@@ -131,8 +134,8 @@ def get_pipeline(
     )
 
 
-def _sse_event(event: str, payload: Dict[str, object]) -> str:
-    return f"event: {event}\ndata: {json.dumps(payload)}\n\n"
+def _sse_event(event: str, payload: BaseModel) -> str:
+    return f"event: {event}\ndata: {payload.model_dump_json()}\n\n"
 
 
 @app.get("/health", response_model=HealthResponse)
@@ -160,7 +163,17 @@ async def ingest(
 ) -> IngestionResult:
     """Fetch reviews from a registered adapter, normalize to RawReview, and deduplicate."""
     try:
-        fetched = await registry.fetch(payload.source, **payload.params)
+        fetched = await registry.fetch(payload.source, **payload.params.model_dump())
+    except ValidationError as exc:
+        errors = [
+            {
+                "loc": list(err.get("loc", ())),
+                "msg": err.get("msg", "Invalid parameter"),
+                "type": err.get("type", "value_error"),
+            }
+            for err in exc.errors(include_url=False)
+        ]
+        raise HTTPException(status_code=400, detail=errors) from exc
     except (ValueError, TypeError, FileNotFoundError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except httpx.HTTPError as exc:
@@ -222,10 +235,11 @@ async def summary_stream(
             detail="LLM API key is not configured. Set LLM_API_KEY (or provider key) in .env.",
         )
 
-    insights = store.list_insights(source=source)
+    source_filter = source.strip() or None if source is not None else None
+    insights = store.list_insights(source=source_filter)
     dlq = store.list_dlq(include_resolved=False)
-    if source is not None:
-        dlq = [record for record in dlq if record.review.source == source]
+    if source_filter is not None:
+        dlq = [record for record in dlq if record.review.source == source_filter]
     metrics = pipeline.aggregate_insights(insights, dlq=dlq)
 
     async def event_generator() -> AsyncIterator[str]:
@@ -234,22 +248,22 @@ async def summary_stream(
                 if await request.is_disconnected():
                     logger.info("SSE client disconnected during summary stream")
                     return
-                yield _sse_event("chunk", {"text": chunk})
+                yield _sse_event("chunk", SseChunkEvent(text=chunk))
             if await request.is_disconnected():
                 logger.info("SSE client disconnected before done event")
                 return
             yield _sse_event(
                 "done",
-                {
-                    "analyzed_count": metrics.analyzed_count,
-                    "dlq_count": metrics.dlq_count,
-                },
+                SseDoneEvent(
+                    analyzed_count=metrics.analyzed_count,
+                    dlq_count=metrics.dlq_count,
+                ),
             )
         except Exception as exc:
             logger.exception("Error while streaming summary")
             yield _sse_event(
                 "error",
-                {"error_type": type(exc).__name__, "message": str(exc)},
+                SseErrorEvent(error_type=type(exc).__name__, message=str(exc)),
             )
 
     return StreamingResponse(

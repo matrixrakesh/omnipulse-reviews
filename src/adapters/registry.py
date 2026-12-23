@@ -16,7 +16,9 @@ class AdapterRegistry:
         self._adapters: Dict[str, BaseReviewAdapter] = {}
 
     def register(self, adapter: BaseReviewAdapter) -> None:
-        if not adapter.source_name:
+        if not isinstance(adapter, BaseReviewAdapter):
+            raise TypeError("Adapter must be an instance of BaseReviewAdapter.")
+        if not adapter.source_name or not adapter.source_name.strip():
             raise ValueError("Adapter must define a non-empty source_name.")
         self._adapters[adapter.source_name] = adapter
 

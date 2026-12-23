@@ -36,8 +36,11 @@ from src.schemas import (
     AnalysisResult,
     AnalyzedReview,
     DeadLetterRecord,
+    PipelineConfig,
     RawReview,
     ReviewInsight,
+    TimerTelemetryEvent,
+    TokenUsageEvent,
 )
 from src.store import BaseReviewStore
 
@@ -100,15 +103,16 @@ def async_timer(
                 raise
             finally:
                 duration_ms = round((time.perf_counter() - start) * 1000, 3)
-                payload: Dict[str, Any] = {
-                    "event": "async_timer",
-                    "operation": op_name,
-                    "duration_ms": duration_ms,
-                    "status": status,
-                }
-                if error_type is not None:
-                    payload["error_type"] = error_type
-                telemetry_logger.info(json.dumps(payload), extra=payload)
+                event = TimerTelemetryEvent(
+                    operation=op_name,
+                    duration_ms=duration_ms,
+                    status=status,  # type: ignore[arg-type]
+                    error_type=error_type,
+                )
+                telemetry_logger.info(
+                    event.model_dump_json(exclude_none=True),
+                    extra=event.model_dump(exclude_none=True),
+                )
 
         return wrapper
 
@@ -153,15 +157,17 @@ def _log_token_usage(operation: str, model: str, usage: Any) -> None:
     if prompt_tokens is None and completion_tokens is None and total_tokens is None:
         return
 
-    payload: Dict[str, Any] = {
-        "event": "llm_usage",
-        "operation": operation,
-        "model": model,
-        "prompt_tokens": prompt_tokens,
-        "completion_tokens": completion_tokens,
-        "total_tokens": total_tokens,
-    }
-    telemetry_logger.info(json.dumps(payload), extra=payload)
+    event = TokenUsageEvent(
+        operation=operation,
+        model=model,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=total_tokens,
+    )
+    telemetry_logger.info(
+        event.model_dump_json(exclude_none=True),
+        extra=event.model_dump(exclude_none=True),
+    )
 
 
 def _format_review_prompt(review: RawReview) -> str:
@@ -339,13 +345,20 @@ class ReviewPipeline:
         max_retries: int = 3,
         retry_min_wait: float = 0.5,
         retry_max_wait: float = 8.0,
+        config: Optional[PipelineConfig] = None,
     ) -> None:
         self.llm_client = llm_client
         self.store = store
-        self.max_concurrency = max(1, max_concurrency)
-        self.max_retries = max(1, max_retries)
-        self.retry_min_wait = retry_min_wait
-        self.retry_max_wait = retry_max_wait
+        self.config = config or PipelineConfig(
+            max_concurrency=max_concurrency,
+            max_retries=max_retries,
+            retry_min_wait=retry_min_wait,
+            retry_max_wait=retry_max_wait,
+        )
+        self.max_concurrency = self.config.max_concurrency
+        self.max_retries = self.config.max_retries
+        self.retry_min_wait = self.config.retry_min_wait
+        self.retry_max_wait = self.config.retry_max_wait
 
     @staticmethod
     def deduplicate_in_batch(reviews: List[RawReview]) -> Tuple[List[RawReview], int]:

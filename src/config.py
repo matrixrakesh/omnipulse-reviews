@@ -2,11 +2,12 @@ from __future__ import annotations
 
 from typing import Literal, Optional
 
-from pydantic import Field
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 LLMProvider = Literal["openai", "groq", "gemini", "openai_compatible"]
 StoreBackend = Literal["memory", "sqlite"]
+LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 
 PROVIDER_BASE_URLS: dict[str, str] = {
     "openai": "https://api.openai.com/v1",
@@ -52,7 +53,41 @@ class Settings(BaseSettings):
     sqlite_path: str = Field(default="data/omnipulse.db")
 
     # Logging
-    log_level: str = Field(default="INFO")
+    log_level: LogLevel = Field(default="INFO")
+
+    @field_validator(
+        "llm_api_key",
+        "llm_base_url",
+        "llm_model",
+        "openai_api_key",
+        "groq_api_key",
+        "gemini_api_key",
+        mode="before",
+    )
+    @classmethod
+    def _empty_str_to_none(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = str(value).strip()
+        return cleaned or None
+
+    @field_validator("llm_base_url")
+    @classmethod
+    def _validate_base_url(cls, value: Optional[str]) -> Optional[str]:
+        if value is not None and not value.startswith(("http://", "https://")):
+            raise ValueError("LLM_BASE_URL must start with http:// or https://.")
+        return value
+
+    @field_validator("log_level", mode="before")
+    @classmethod
+    def _normalize_log_level(cls, value: str) -> str:
+        return str(value).strip().upper()
+
+    @model_validator(mode="after")
+    def _validate_sqlite_path(self) -> "Settings":
+        if self.store_backend == "sqlite" and not self.sqlite_path.strip():
+            raise ValueError("SQLITE_PATH must be non-empty when STORE_BACKEND='sqlite'.")
+        return self
 
     def resolved_base_url(self) -> Optional[str]:
         """Return explicit LLM_BASE_URL or the default URL for the selected provider."""

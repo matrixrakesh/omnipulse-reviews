@@ -102,8 +102,22 @@ async def test_ingest_csv_deduplicates_and_validates(api_settings: Settings, mem
     assert second.json()["new_count"] == 0
     assert second.json()["duplicate_count"] == 3
 
-    assert bad.status_code == 400
+    assert bad.status_code == 422
     assert unsupported.status_code == 422
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        missing_app_id = await client.post("/ingest", json={"source": "apple_appstore", "params": {}})
+        bad_count = await client.post(
+            "/ingest",
+            json={"source": "google_play", "params": {"app_id": "com.example.app", "count": 5000}},
+        )
+        extra_field = await client.post(
+            "/ingest",
+            json={"source": "csv", "params": {"csv_content": "text\nhi", "typo_field": 1}},
+        )
+    assert missing_app_id.status_code == 422
+    assert bad_count.status_code == 422
+    assert extra_field.status_code == 422
 
 
 @pytest.mark.asyncio
@@ -176,6 +190,9 @@ async def test_analyze_and_sse_stream_with_pipeline_override(
         assert data["metrics"]["analyzed_count"] == 2
         assert data["metrics"]["dlq_count"] == 1
         assert len(data["metrics"]["high_urgency_items"]) == 1
+
+        bad_analyze = await client.post("/analyze", json={"unknown_param": True})
+        assert bad_analyze.status_code == 422
 
         stream_resp = await client.get("/summary/stream")
         assert stream_resp.status_code == 200

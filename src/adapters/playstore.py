@@ -1,20 +1,45 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import datetime, timezone
 from typing import Any, List, Optional
 
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+
 from src.adapters.base import BaseReviewAdapter
-from src.schemas import RawReview
+from src.schemas import PlayStoreIngestParams, RawReview
+
+logger = logging.getLogger("omnipulse.adapters.playstore")
 
 
-class PlayStoreAdapter(BaseReviewAdapter):
-    """Fetches Google Play Store reviews without blocking the asyncio event loop."""
+class _PlayStoreItem(BaseModel):
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
 
-    source_name = "google_play"
+    review_id: str = Field(alias="reviewId", min_length=1)
+    author: str = Field(default="Anonymous", alias="userName")
+    rating: Optional[int] = Field(default=None, alias="score")
+    text: str = Field(alias="content", min_length=1)
+    timestamp: str = Field(default="", alias="at")
 
-    @staticmethod
-    def _normalize_rating(value: Any) -> Optional[int]:
+    @field_validator("review_id", "text", mode="before")
+    @classmethod
+    def _clean_required(cls, value: Any) -> str:
+        if value is None:
+            raise ValueError("required field cannot be None")
+        return str(value).strip()
+
+    @field_validator("author", mode="before")
+    @classmethod
+    def _clean_author(cls, value: Any) -> str:
+        if value is None:
+            return "Anonymous"
+        cleaned = str(value).strip()
+        return cleaned or "Anonymous"
+
+    @field_validator("rating", mode="before")
+    @classmethod
+    def _normalize_rating(cls, value: Any) -> Optional[int]:
         if value is None:
             return None
         try:
@@ -23,15 +48,33 @@ class PlayStoreAdapter(BaseReviewAdapter):
             return None
         return rating if 1 <= rating <= 5 else None
 
-    @staticmethod
-    def _normalize_timestamp(value: Any) -> str:
+    @field_validator("timestamp", mode="before")
+    @classmethod
+    def _normalize_timestamp(cls, value: Any) -> str:
         if isinstance(value, datetime):
             if value.tzinfo is None:
                 return value.replace(tzinfo=timezone.utc).isoformat()
             return value.isoformat()
-        if value is None:
+        if value is None or not str(value).strip():
             return datetime.now(timezone.utc).isoformat()
-        return str(value)
+        return str(value).strip()
+
+    def to_raw_review(self, source: str) -> RawReview:
+        return RawReview(
+            source=source,
+            review_id=self.review_id,
+            author=self.author,
+            rating=self.rating,
+            text=self.text,
+            timestamp=self.timestamp,
+        )
+
+
+class PlayStoreAdapter(BaseReviewAdapter):
+    """Fetches Google Play Store reviews without blocking the asyncio event loop."""
+
+    source_name = "google_play"
+    params_model = PlayStoreIngestParams
 
     @staticmethod
     def _fetch_sync(
@@ -60,39 +103,26 @@ class PlayStoreAdapter(BaseReviewAdapter):
         return list(result)
 
     async def fetch(self, **params: Any) -> List[RawReview]:
-        app_id = params.get("app_id")
-        if not app_id:
-            raise ValueError("params.app_id is required for google_play ingestion.")
-        lang = str(params.get("lang", "en"))
-        country = str(params.get("country", "in"))
-        count = int(params.get("count", 100))
-        sort = str(params.get("sort", "newest"))
-
+        validated: PlayStoreIngestParams = self.validate_params(params)
         raw_items = await asyncio.to_thread(
-            self._fetch_sync, str(app_id), lang, country, count, sort
+            self._fetch_sync,
+            validated.app_id,
+            validated.lang,
+            validated.country,
+            validated.count,
+            validated.sort,
         )
 
         normalized: List[RawReview] = []
         for item in raw_items:
-            text = str(item.get("content") or "").strip()
-            if not text:
+            if not isinstance(item, dict):
                 continue
-
-            review_id = str(item.get("reviewId") or "").strip()
-            if not review_id:
+            try:
+                parsed = _PlayStoreItem.model_validate(item)
+                normalized.append(parsed.to_raw_review(self.source_name))
+            except ValidationError:
+                logger.warning("Skipping malformed Play Store review entry")
                 continue
-
-            author = str(item.get("userName") or "").strip() or "Anonymous"
-            normalized.append(
-                RawReview(
-                    source=self.source_name,
-                    review_id=review_id,
-                    author=author,
-                    rating=self._normalize_rating(item.get("score")),
-                    text=text,
-                    timestamp=self._normalize_timestamp(item.get("at")),
-                )
-            )
 
         return normalized
 
