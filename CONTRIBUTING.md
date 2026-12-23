@@ -9,7 +9,7 @@ Follow [INSTALL.md](INSTALL.md) to set up a Python virtual environment, install 
 ## Workflow
 
 1. Fork the repository and create a feature branch (`git checkout -b feat/your-feature`).
-2. Keep platform-specific ingestion logic isolated inside `src/adapters/` by subclassing `BaseReviewAdapter` and registering in `build_default_registry()`.
+2. Keep platform-specific ingestion logic isolated inside `src/adapters/` by subclassing `BaseReviewAdapter` and registering in `AdapterRegistry.create_default()`.
 3. Ensure every adapter returns `list[RawReview]` and uses `async`/`await` for network I/O (wrap blocking libraries with `asyncio.to_thread`).
 4. Keep prompts, schemas, and tests **domain-agnostic** (do not hardcode a single company or vertical).
 5. Use Pydantic v2 idioms only (`ConfigDict`, `@field_validator`, `@model_validator`, `model_validate`, `model_validate_json`, `model_dump_json`), set `extra="forbid"` on API request models, and preserve backward compatibility on `RawReview` and `ReviewInsight`.

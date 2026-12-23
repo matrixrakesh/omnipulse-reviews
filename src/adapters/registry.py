@@ -35,11 +35,16 @@ class AdapterRegistry:
         adapter = self.get(source_name)
         return await adapter.fetch(**params)
 
+    @classmethod
+    def create_default(cls) -> "AdapterRegistry":
+        """Create an AdapterRegistry populated with all built-in review adapters."""
+        registry = cls()
+        registry.register(AppStoreAdapter())
+        registry.register(PlayStoreAdapter())
+        registry.register(CsvReviewAdapter())
+        return registry
+
 
 def build_default_registry() -> AdapterRegistry:
-    """Create an AdapterRegistry populated with all built-in review adapters."""
-    registry = AdapterRegistry()
-    registry.register(AppStoreAdapter())
-    registry.register(PlayStoreAdapter())
-    registry.register(CsvReviewAdapter())
-    return registry
+    """Backward-compatible wrapper around AdapterRegistry.create_default()."""
+    return AdapterRegistry.create_default()

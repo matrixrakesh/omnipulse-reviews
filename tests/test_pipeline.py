@@ -344,5 +344,35 @@ async def test_insight_validation_conflict_routes_to_dlq(sample_reviews, memory_
     assert result.dlq[0].error_type == ValidationError.__name__
 
 
+@pytest.mark.asyncio
+async def test_oop_factories_and_base_llm_abc():
+    from src.adapters import AdapterRegistry
+    from src.config import Settings
+    from src.main import ServiceContainer, SseFormatter
+    from src.pipeline import BaseLLMClient, OpenAICompatibleLLMClient
+    from src.schemas import SseChunkEvent
+    from src.store import BaseReviewStore, InMemoryReviewStore
+
+    with pytest.raises(TypeError):
+        BaseLLMClient()  # type: ignore[abstract]
+
+    assert issubclass(OpenAICompatibleLLMClient, BaseLLMClient)
+    assert issubclass(FakeLLMClient, BaseLLMClient)
+
+    registry = AdapterRegistry.create_default()
+    assert registry.list_sources() == ["apple_appstore", "csv", "google_play"]
+
+    store = BaseReviewStore.from_settings(Settings(_env_file=None, store_backend="memory"))
+    assert isinstance(store, InMemoryReviewStore)
+
+    formatted = SseFormatter.format("chunk", SseChunkEvent(text="hello"))
+    assert formatted == 'event: chunk\ndata: {"text":"hello"}\n\n'
+
+    container = ServiceContainer(Settings(_env_file=None, store_backend="memory", llm_api_key=None))
+    assert container.store is None
+    await container.shutdown()
+
+
+
 
 

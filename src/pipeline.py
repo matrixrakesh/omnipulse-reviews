@@ -5,6 +5,7 @@ import functools
 import json
 import logging
 import time
+from abc import ABC, abstractmethod
 from datetime import datetime, timezone
 from typing import (
     Any,
@@ -15,7 +16,6 @@ from typing import (
     List,
     Optional,
     ParamSpec,
-    Protocol,
     Tuple,
     TypeVar,
 )
@@ -82,6 +82,61 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+class TelemetryLogger:
+    """Structured telemetry logger for async timing and LLM token usage events."""
+
+    def __init__(self, target_logger: logging.Logger = telemetry_logger) -> None:
+        self._logger = target_logger
+
+    def log_timing(
+        self,
+        operation: str,
+        duration_ms: float,
+        status: str,
+        error_type: Optional[str] = None,
+    ) -> None:
+        event = TimerTelemetryEvent(
+            operation=operation,
+            duration_ms=duration_ms,
+            status=status,  # type: ignore[arg-type]
+            error_type=error_type,
+        )
+        self._logger.info(
+            event.model_dump_json(exclude_none=True),
+            extra=event.model_dump(exclude_none=True),
+        )
+
+    def log_token_usage(self, operation: str, model: str, usage: Any) -> None:
+        if usage is None:
+            return
+        if isinstance(usage, dict):
+            prompt_tokens = usage.get("prompt_tokens")
+            completion_tokens = usage.get("completion_tokens")
+            total_tokens = usage.get("total_tokens")
+        else:
+            prompt_tokens = getattr(usage, "prompt_tokens", None)
+            completion_tokens = getattr(usage, "completion_tokens", None)
+            total_tokens = getattr(usage, "total_tokens", None)
+
+        if prompt_tokens is None and completion_tokens is None and total_tokens is None:
+            return
+
+        event = TokenUsageEvent(
+            operation=operation,
+            model=model,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
+        )
+        self._logger.info(
+            event.model_dump_json(exclude_none=True),
+            extra=event.model_dump(exclude_none=True),
+        )
+
+
+_default_telemetry = TelemetryLogger()
+
+
 def async_timer(
     operation: Optional[str] = None,
 ) -> Callable[[Callable[P, Awaitable[T]]], Callable[P, Awaitable[T]]]:
@@ -103,15 +158,11 @@ def async_timer(
                 raise
             finally:
                 duration_ms = round((time.perf_counter() - start) * 1000, 3)
-                event = TimerTelemetryEvent(
+                _default_telemetry.log_timing(
                     operation=op_name,
                     duration_ms=duration_ms,
-                    status=status,  # type: ignore[arg-type]
+                    status=status,
                     error_type=error_type,
-                )
-                telemetry_logger.info(
-                    event.model_dump_json(exclude_none=True),
-                    extra=event.model_dump(exclude_none=True),
                 )
 
         return wrapper
@@ -119,86 +170,32 @@ def async_timer(
     return decorator
 
 
-def _enforce_strict_schema(node: Any) -> Any:
-    if isinstance(node, list):
-        return [_enforce_strict_schema(item) for item in node]
-    if not isinstance(node, dict):
-        return node
-
-    result = {key: _enforce_strict_schema(val) for key, val in node.items()}
-
-    properties = result.get("properties")
-    if isinstance(properties, dict):
-        result["additionalProperties"] = False
-        result["required"] = list(properties.keys())
-    elif result.get("type") == "object":
-        result["additionalProperties"] = False
-
-    return result
-
-
-def _strict_insight_schema(schema: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    base = ReviewInsight.model_json_schema() if schema is None else schema
-    return _enforce_strict_schema(base)
-
-
-def _log_token_usage(operation: str, model: str, usage: Any) -> None:
-    if usage is None:
-        return
-    if isinstance(usage, dict):
-        prompt_tokens = usage.get("prompt_tokens")
-        completion_tokens = usage.get("completion_tokens")
-        total_tokens = usage.get("total_tokens")
-    else:
-        prompt_tokens = getattr(usage, "prompt_tokens", None)
-        completion_tokens = getattr(usage, "completion_tokens", None)
-        total_tokens = getattr(usage, "total_tokens", None)
-
-    if prompt_tokens is None and completion_tokens is None and total_tokens is None:
-        return
-
-    event = TokenUsageEvent(
-        operation=operation,
-        model=model,
-        prompt_tokens=prompt_tokens,
-        completion_tokens=completion_tokens,
-        total_tokens=total_tokens,
-    )
-    telemetry_logger.info(
-        event.model_dump_json(exclude_none=True),
-        extra=event.model_dump(exclude_none=True),
-    )
-
-
-def _format_review_prompt(review: RawReview) -> str:
-    rating_part = f"{review.rating}/5" if review.rating is not None else "unrated"
-    return (
-        f"Source: {review.source}\n"
-        f"Review ID: {review.review_id}\n"
-        f"Author: {review.author}\n"
-        f"Rating: {rating_part}\n"
-        f"Timestamp: {review.timestamp}\n"
-        f"Text: {review.text}"
-    )
-
-
-class LLMClient(Protocol):
-    """Provider-agnostic LLM client interface."""
+class BaseLLMClient(ABC):
+    """Abstract base class for provider-agnostic LLM clients."""
 
     model: str
 
+    @abstractmethod
     async def classify_review(self, review: RawReview) -> ReviewInsight:
-        ...
+        """Extract a validated ReviewInsight from a single RawReview."""
 
+    @abstractmethod
     def stream_summary(
         self,
         metrics: AggregatedMetrics,
         sample_insights: List[AnalyzedReview],
     ) -> AsyncIterator[str]:
-        ...
+        """Yield streamed stakeholder summary text chunks."""
+
+    async def aclose(self) -> None:
+        """Close any underlying async HTTP client resources (no-op by default)."""
 
 
-class OpenAICompatibleLLMClient:
+# Backward-compatible alias for existing imports
+LLMClient = BaseLLMClient
+
+
+class OpenAICompatibleLLMClient(BaseLLMClient):
     """Async OpenAI-compatible client supporting OpenAI, Groq, Gemini, and local servers."""
 
     def __init__(
@@ -208,18 +205,54 @@ class OpenAICompatibleLLMClient:
         model: str,
         base_url: Optional[str] = None,
         timeout: float = 30.0,
+        telemetry: Optional[TelemetryLogger] = None,
     ) -> None:
         if not api_key:
             raise ValueError("LLM API key must be provided via configuration/environment variables.")
         self.model = model
         self.base_url = base_url
+        self._telemetry = telemetry or _default_telemetry
         self._client = openai.AsyncOpenAI(
             api_key=api_key,
             base_url=base_url,
             timeout=timeout,
             max_retries=0,  # Retries are controlled explicitly via tenacity in the pipeline.
         )
-        self._schema = _strict_insight_schema()
+        self._schema = self.build_strict_schema()
+
+    @classmethod
+    def _enforce_strict_schema(cls, node: Any) -> Any:
+        if isinstance(node, list):
+            return [cls._enforce_strict_schema(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+
+        result = {key: cls._enforce_strict_schema(val) for key, val in node.items()}
+        properties = result.get("properties")
+        if isinstance(properties, dict):
+            result["additionalProperties"] = False
+            result["required"] = list(properties.keys())
+        elif result.get("type") == "object":
+            result["additionalProperties"] = False
+        return result
+
+    @classmethod
+    def build_strict_schema(cls, schema: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Recursively enforce additionalProperties=False and required keys for Structured Outputs."""
+        base = ReviewInsight.model_json_schema() if schema is None else schema
+        return cls._enforce_strict_schema(base)
+
+    @staticmethod
+    def _format_review_prompt(review: RawReview) -> str:
+        rating_part = f"{review.rating}/5" if review.rating is not None else "unrated"
+        return (
+            f"Source: {review.source}\n"
+            f"Review ID: {review.review_id}\n"
+            f"Author: {review.author}\n"
+            f"Rating: {rating_part}\n"
+            f"Timestamp: {review.timestamp}\n"
+            f"Text: {review.text}"
+        )
 
     @classmethod
     def from_settings(cls, settings: Settings) -> Optional["OpenAICompatibleLLMClient"]:
@@ -241,7 +274,7 @@ class OpenAICompatibleLLMClient:
     async def classify_review(self, review: RawReview) -> ReviewInsight:
         messages = [
             {"role": "system", "content": _CLASSIFY_SYSTEM_PROMPT},
-            {"role": "user", "content": _format_review_prompt(review)},
+            {"role": "user", "content": self._format_review_prompt(review)},
         ]
         try:
             response = await self._client.chat.completions.create(
@@ -267,7 +300,7 @@ class OpenAICompatibleLLMClient:
                     "role": "system",
                     "content": f"{_CLASSIFY_SYSTEM_PROMPT}\nJSON Schema: {schema_json}",
                 },
-                {"role": "user", "content": _format_review_prompt(review)},
+                {"role": "user", "content": self._format_review_prompt(review)},
             ]
             response = await self._client.chat.completions.create(
                 model=self.model,
@@ -276,7 +309,7 @@ class OpenAICompatibleLLMClient:
                 response_format={"type": "json_object"},
             )
 
-        _log_token_usage("classify_review", self.model, getattr(response, "usage", None))
+        self._telemetry.log_token_usage("classify_review", self.model, getattr(response, "usage", None))
         content = response.choices[0].message.content or ""
         return ReviewInsight.model_validate_json(content)
 
@@ -325,12 +358,16 @@ class OpenAICompatibleLLMClient:
             stream=True,
         )
         async for chunk in stream:
-            _log_token_usage("stream_summary", self.model, getattr(chunk, "usage", None))
+            self._telemetry.log_token_usage("stream_summary", self.model, getattr(chunk, "usage", None))
             if not chunk.choices:
                 continue
             delta = chunk.choices[0].delta
             if delta and delta.content:
                 yield delta.content
+
+
+# Backward-compatible helper alias for existing tests/imports
+_strict_insight_schema = OpenAICompatibleLLMClient.build_strict_schema
 
 
 class ReviewPipeline:

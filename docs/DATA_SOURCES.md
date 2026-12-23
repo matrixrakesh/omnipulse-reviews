@@ -38,6 +38,6 @@ All adapters live under `src/adapters/`, use `async`/`await` (or wrap blocking c
 1. Create `src/adapters/<source>.py`.
 2. Subclass `BaseReviewAdapter` (`src/adapters/base.py`), set `source_name`, and implement `async def fetch(self, **params) -> list[RawReview]`, mapping fields to `RawReview` (`source`, `review_id`, `author`, `rating`, `text`, `timestamp`).
 3. Wrap any blocking I/O in `asyncio.to_thread`.
-4. Export the adapter class from `src/adapters/__init__.py` and register it in `build_default_registry()` (`src/adapters/registry.py`).
+4. Export the adapter class from `src/adapters/__init__.py` and register it in `AdapterRegistry.create_default()` (`src/adapters/registry.py`).
 5. Add the new source name and typed param/request model to the discriminated `IngestRequest` union in `src/schemas.py`.
 6. Add mocked offline unit tests in `tests/test_adapters.py`.

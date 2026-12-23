@@ -11,7 +11,7 @@ from pydantic import BaseModel, ValidationError
 
 from src.adapters import AdapterRegistry, build_default_registry
 from src.config import Settings
-from src.pipeline import LLMClient, OpenAICompatibleLLMClient, ReviewPipeline
+from src.pipeline import BaseLLMClient, OpenAICompatibleLLMClient, ReviewPipeline
 from src.schemas import (
     AnalysisResult,
     AnalyzeRequest,
@@ -27,46 +27,69 @@ from src.store import BaseReviewStore, create_store
 logger = logging.getLogger("omnipulse.api")
 
 
-def _configure_logging(level_name: str) -> None:
-    level = getattr(logging, level_name.upper(), logging.INFO)
-    logging.basicConfig(
-        level=level,
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
-    )
+class SseFormatter:
+    """Formats validated Pydantic models as Server-Sent Events frames."""
+
+    @staticmethod
+    def format(event: str, payload: BaseModel) -> str:
+        return f"event: {event}\ndata: {payload.model_dump_json()}\n\n"
+
+
+class ServiceContainer:
+    """Owns the lifecycle of core OmniPulse services attached to FastAPI app.state."""
+
+    def __init__(self, settings: Optional[Settings] = None) -> None:
+        self.settings = settings or Settings()
+        self.store: Optional[BaseReviewStore] = None
+        self.adapter_registry: Optional[AdapterRegistry] = None
+        self.llm_client: Optional[BaseLLMClient] = None
+        self.pipeline: Optional[ReviewPipeline] = None
+
+    @staticmethod
+    def configure_logging(level_name: str) -> None:
+        level = getattr(logging, level_name.upper(), logging.INFO)
+        logging.basicConfig(
+            level=level,
+            format="%(asctime)s %(levelname)s %(name)s %(message)s",
+        )
+
+    def startup(self, app: FastAPI) -> None:
+        self.configure_logging(self.settings.log_level)
+        self.store = create_store(self.settings)
+        self.adapter_registry = build_default_registry()
+        self.llm_client = OpenAICompatibleLLMClient.from_settings(self.settings)
+        self.pipeline = (
+            ReviewPipeline(
+                llm_client=self.llm_client,
+                store=self.store,
+                max_concurrency=self.settings.llm_max_concurrency,
+                max_retries=self.settings.llm_max_retries,
+            )
+            if self.llm_client is not None
+            else None
+        )
+
+        app.state.settings = self.settings
+        app.state.store = self.store
+        app.state.adapter_registry = self.adapter_registry
+        app.state.llm_client = self.llm_client
+        app.state.pipeline = self.pipeline
+
+    async def shutdown(self) -> None:
+        if self.llm_client is not None:
+            await self.llm_client.aclose()
+        if self.store is not None:
+            self.store.close()
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    settings = Settings()
-    _configure_logging(settings.log_level)
-    store = create_store(settings)
-    adapter_registry = build_default_registry()
-    llm_client = OpenAICompatibleLLMClient.from_settings(settings)
-    pipeline = (
-        ReviewPipeline(
-            llm_client=llm_client,
-            store=store,
-            max_concurrency=settings.llm_max_concurrency,
-            max_retries=settings.llm_max_retries,
-        )
-        if llm_client is not None
-        else None
-    )
-
-    app.state.settings = settings
-    app.state.store = store
-    app.state.adapter_registry = adapter_registry
-    app.state.llm_client = llm_client
-    app.state.pipeline = pipeline
+    container = ServiceContainer()
+    container.startup(app)
     try:
         yield
     finally:
-        aclose_fn = getattr(llm_client, "aclose", None)
-        if callable(aclose_fn):
-            await aclose_fn()
-        close_fn = getattr(store, "close", None)
-        if callable(close_fn):
-            close_fn()
+        await container.shutdown()
 
 
 app = FastAPI(
@@ -101,7 +124,7 @@ def get_adapter_registry(request: Request) -> AdapterRegistry:
     return registry
 
 
-def get_llm_client(request: Request) -> Optional[LLMClient]:
+def get_llm_client(request: Request) -> Optional[BaseLLMClient]:
     if not hasattr(request.app.state, "llm_client"):
         request.app.state.llm_client = OpenAICompatibleLLMClient.from_settings(
             get_settings(request)
@@ -113,7 +136,7 @@ def get_pipeline(
     request: Request,
     settings: Settings = Depends(get_settings),
     store: BaseReviewStore = Depends(get_store),
-    llm_client: Optional[LLMClient] = Depends(get_llm_client),
+    llm_client: Optional[BaseLLMClient] = Depends(get_llm_client),
 ) -> Optional[ReviewPipeline]:
     if llm_client is None:
         return None
@@ -134,15 +157,11 @@ def get_pipeline(
     )
 
 
-def _sse_event(event: str, payload: BaseModel) -> str:
-    return f"event: {event}\ndata: {payload.model_dump_json()}\n\n"
-
-
 @app.get("/health", response_model=HealthResponse)
 async def health(
     settings: Settings = Depends(get_settings),
     store: BaseReviewStore = Depends(get_store),
-    llm_client: Optional[LLMClient] = Depends(get_llm_client),
+    llm_client: Optional[BaseLLMClient] = Depends(get_llm_client),
 ) -> HealthResponse:
     """Return service health, backend info, and stored record counts."""
     return HealthResponse(
@@ -248,11 +267,11 @@ async def summary_stream(
                 if await request.is_disconnected():
                     logger.info("SSE client disconnected during summary stream")
                     return
-                yield _sse_event("chunk", SseChunkEvent(text=chunk))
+                yield SseFormatter.format("chunk", SseChunkEvent(text=chunk))
             if await request.is_disconnected():
                 logger.info("SSE client disconnected before done event")
                 return
-            yield _sse_event(
+            yield SseFormatter.format(
                 "done",
                 SseDoneEvent(
                     analyzed_count=metrics.analyzed_count,
@@ -261,7 +280,7 @@ async def summary_stream(
             )
         except Exception as exc:
             logger.exception("Error while streaming summary")
-            yield _sse_event(
+            yield SseFormatter.format(
                 "error",
                 SseErrorEvent(error_type=type(exc).__name__, message=str(exc)),
             )

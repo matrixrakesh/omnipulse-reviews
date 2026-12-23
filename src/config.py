@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Literal, Optional
+from typing import ClassVar, Literal, Optional
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -9,22 +9,22 @@ LLMProvider = Literal["openai", "groq", "gemini", "openai_compatible"]
 StoreBackend = Literal["memory", "sqlite"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 
-PROVIDER_BASE_URLS: dict[str, str] = {
-    "openai": "https://api.openai.com/v1",
-    "groq": "https://api.groq.com/openai/v1",
-    "gemini": "https://generativelanguage.googleapis.com/v1beta/openai/",
-}
-
-PROVIDER_DEFAULT_MODELS: dict[str, str] = {
-    "openai": "gpt-4o-mini",
-    "groq": "llama-3.3-70b-versatile",
-    "gemini": "gemini-2.5-flash",
-    "openai_compatible": "gpt-4o-mini",
-}
-
 
 class Settings(BaseSettings):
     """Runtime configuration loaded from environment variables or .env file."""
+
+    PROVIDER_BASE_URLS: ClassVar[dict[str, str]] = {
+        "openai": "https://api.openai.com/v1",
+        "groq": "https://api.groq.com/openai/v1",
+        "gemini": "https://generativelanguage.googleapis.com/v1beta/openai/",
+    }
+
+    PROVIDER_DEFAULT_MODELS: ClassVar[dict[str, str]] = {
+        "openai": "gpt-4o-mini",
+        "groq": "llama-3.3-70b-versatile",
+        "gemini": "gemini-2.5-flash",
+        "openai_compatible": "gpt-4o-mini",
+    }
 
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -93,13 +93,13 @@ class Settings(BaseSettings):
         """Return explicit LLM_BASE_URL or the default URL for the selected provider."""
         if self.llm_base_url:
             return self.llm_base_url
-        return PROVIDER_BASE_URLS.get(self.llm_provider)
+        return self.PROVIDER_BASE_URLS.get(self.llm_provider)
 
     def resolved_model(self) -> str:
         """Return explicit LLM_MODEL or the default model for the selected provider."""
         if self.llm_model:
             return self.llm_model
-        return PROVIDER_DEFAULT_MODELS.get(self.llm_provider, "gpt-4o-mini")
+        return self.PROVIDER_DEFAULT_MODELS.get(self.llm_provider, "gpt-4o-mini")
 
     def resolved_api_key(self) -> Optional[str]:
         """Return LLM_API_KEY or fall back to the provider-specific key from .env / env."""
@@ -111,3 +111,8 @@ class Settings(BaseSettings):
             "gemini": self.gemini_api_key,
         }
         return key_by_provider.get(self.llm_provider) or None
+
+
+# Backward-compatible module-level aliases
+PROVIDER_BASE_URLS = Settings.PROVIDER_BASE_URLS
+PROVIDER_DEFAULT_MODELS = Settings.PROVIDER_DEFAULT_MODELS

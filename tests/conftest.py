@@ -5,11 +5,12 @@ from typing import AsyncIterator, Callable, Dict, List, Optional
 
 import pytest
 
+from src.pipeline import BaseLLMClient
 from src.schemas import AggregatedMetrics, AnalyzedReview, RawReview, ReviewInsight
 from src.store import InMemoryReviewStore
 
 
-class FakeLLMClient:
+class FakeLLMClient(BaseLLMClient):
     """Offline fake LLM client for deterministic unit and API tests."""
 
     def __init__(

@@ -62,6 +62,16 @@ class BaseReviewStore(ABC):
     def counts(self) -> Dict[str, int]:
         """Return counts of reviews, insights, and unresolved DLQ records."""
 
+    def close(self) -> None:
+        """Release any underlying store resources (no-op by default)."""
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> "BaseReviewStore":
+        """Factory creating the configured concrete BaseReviewStore subclass."""
+        if settings.store_backend == "memory":
+            return InMemoryReviewStore()
+        return SQLiteReviewStore(settings.sqlite_path)
+
 
 # Backward-compatible type alias for existing imports
 ReviewStore = BaseReviewStore
@@ -548,8 +558,6 @@ class SQLiteReviewStore(BaseReviewStore):
             self._conn.close()
 
 
-def create_store(settings: Settings) -> ReviewStore:
-    """Create the configured ReviewStore backend."""
-    if settings.store_backend == "memory":
-        return InMemoryReviewStore()
-    return SQLiteReviewStore(settings.sqlite_path)
+def create_store(settings: Settings) -> BaseReviewStore:
+    """Backward-compatible wrapper around BaseReviewStore.from_settings()."""
+    return BaseReviewStore.from_settings(settings)
