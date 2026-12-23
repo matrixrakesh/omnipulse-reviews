@@ -1,20 +1,44 @@
 import json
+from typing import Any, List
 from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from src.adapters import AdapterRegistry, BaseReviewAdapter, CsvReviewAdapter
 from src.config import Settings
-from src.main import app, get_llm_client, get_settings, get_store
+from src.main import (
+    app,
+    get_adapter_registry,
+    get_llm_client,
+    get_pipeline,
+    get_settings,
+    get_store,
+)
+from src.pipeline import ReviewPipeline
 from src.schemas import RawReview, ReviewInsight
 from src.store import InMemoryReviewStore
 from tests.conftest import FakeLLMClient
 
 
+class FakeAppStoreAdapter(BaseReviewAdapter):
+    source_name = "apple_appstore"
+
+    def __init__(self, reviews: List[RawReview] | None = None, exc: Exception | None = None) -> None:
+        self._reviews = reviews or []
+        self._exc = exc
+
+    async def fetch(self, **params: Any) -> List[RawReview]:
+        if self._exc is not None:
+            raise self._exc
+        return list(self._reviews)
+
+
 @pytest.fixture
 def api_settings() -> Settings:
     return Settings(
+        _env_file=None,
         llm_provider="openai_compatible",
         llm_api_key=None,
         llm_model="test-model",
@@ -50,8 +74,11 @@ async def test_health_endpoint(api_settings: Settings, memory_store: InMemoryRev
 
 @pytest.mark.asyncio
 async def test_ingest_csv_deduplicates_and_validates(api_settings: Settings, memory_store: InMemoryReviewStore):
+    registry = AdapterRegistry()
+    registry.register(CsvReviewAdapter())
     app.dependency_overrides[get_settings] = lambda: api_settings
     app.dependency_overrides[get_store] = lambda: memory_store
+    app.dependency_overrides[get_adapter_registry] = lambda: registry
 
     csv_data = (
         "review_id,author,rating,text,timestamp\n"
@@ -92,28 +119,35 @@ async def test_ingest_appstore_and_upstream_error(api_settings: Settings, memory
         timestamp="2026-12-05T10:00:00Z",
     )
 
+    ok_registry = AdapterRegistry()
+    ok_registry.register(FakeAppStoreAdapter(reviews=[fake_review]))
+    app.dependency_overrides[get_adapter_registry] = lambda: ok_registry
+
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        with patch("src.main.fetch_appstore_reviews", new=AsyncMock(return_value=[fake_review])):
-            ok = await client.post(
-                "/ingest",
-                json={"source": "apple_appstore", "params": {"app_id": "123456"}},
-            )
+        ok = await client.post(
+            "/ingest",
+            json={"source": "apple_appstore", "params": {"app_id": "123456"}},
+        )
         assert ok.status_code == 200
         assert ok.json()["new_count"] == 1
 
-        with patch(
-            "src.main.fetch_appstore_reviews",
-            new=AsyncMock(side_effect=httpx.ConnectError("network down")),
-        ):
-            err = await client.post(
-                "/ingest",
-                json={"source": "apple_appstore", "params": {"app_id": "123456"}},
-            )
+        err_registry = AdapterRegistry()
+        err_registry.register(FakeAppStoreAdapter(exc=httpx.ConnectError("network down")))
+        app.dependency_overrides[get_adapter_registry] = lambda: err_registry
+
+        err = await client.post(
+            "/ingest",
+            json={"source": "apple_appstore", "params": {"app_id": "123456"}},
+        )
         assert err.status_code == 502
 
 
 @pytest.mark.asyncio
-async def test_analyze_and_sse_stream(api_settings: Settings, memory_store: InMemoryReviewStore, sample_reviews):
+async def test_analyze_and_sse_stream_with_pipeline_override(
+    api_settings: Settings,
+    memory_store: InMemoryReviewStore,
+    sample_reviews,
+):
     app.dependency_overrides[get_settings] = lambda: api_settings
     app.dependency_overrides[get_store] = lambda: memory_store
     app.dependency_overrides[get_llm_client] = lambda: None
@@ -132,7 +166,8 @@ async def test_analyze_and_sse_stream(api_settings: Settings, memory_store: InMe
         return FakeLLMClient._default_handler(review)
 
     fake = FakeLLMClient(handler=handler, summary_chunks=["Two reviews analyzed. ", "One urgent issue."])
-    app.dependency_overrides[get_llm_client] = lambda: fake
+    fake_pipeline = ReviewPipeline(llm_client=fake, store=memory_store, max_concurrency=2, max_retries=2)
+    app.dependency_overrides[get_pipeline] = lambda: fake_pipeline
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         analyze_resp = await client.post("/analyze", json={"only_unanalyzed": True})
@@ -173,7 +208,8 @@ async def test_lifespan_awaits_llm_client_aclose():
         patch("src.main.OpenAICompatibleLLMClient.from_settings", return_value=fake_llm),
     ):
         async with lifespan(app):
-            pass
+            assert app.state.adapter_registry is not None
+            assert app.state.pipeline is not None
 
     fake_llm.aclose.assert_awaited_once()
 
@@ -183,6 +219,7 @@ async def test_summary_stream_stops_when_client_disconnects(memory_store: InMemo
     from src.main import summary_stream
 
     fake_llm = FakeLLMClient(summary_chunks=["first ", "second ", "third"])
+    fake_pipeline = ReviewPipeline(llm_client=fake_llm, store=memory_store)
     calls = {"count": 0}
 
     class FakeRequest:
@@ -194,9 +231,8 @@ async def test_summary_stream_stops_when_client_disconnects(memory_store: InMemo
         request=FakeRequest(),  # type: ignore[arg-type]
         source=None,
         store=memory_store,
-        llm_client=fake_llm,
+        pipeline=fake_pipeline,
     )
     emitted = [chunk async for chunk in response.body_iterator]
     assert len(emitted) == 1
     assert "first " in emitted[0]
-

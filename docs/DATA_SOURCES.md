@@ -12,20 +12,20 @@ All adapters live under `src/adapters/`, use `async`/`await` (or wrap blocking c
 | `youtube` | — | YouTube Data API v3 key | Planned (not yet implemented) |
 
 ## Apple App Store (Implemented)
-- **Adapter:** `src/adapters/appstore.py` (`fetch_appstore_reviews`)
+- **Adapter:** `src/adapters/appstore.py` (`AppStoreAdapter`; wrapper: `fetch_appstore_reviews`)
 - **Auth:** None required
 - **Endpoint:** `https://itunes.apple.com/{country}/rss/customerreviews/id={app_id}/sortBy=mostRecent/json`
 - **Resilience:** Uses `httpx.AsyncClient` and defensive `.get()` parsing; handles single-entry dict payloads, skips app metadata/malformed entries, and defaults missing authors to `"Anonymous"`.
 - **Parameters (`POST /ingest`):** `app_id` *(required)*, `country` (default `"in"`), `timeout` (default `10.0`).
 
 ## Google Play Store (Implemented)
-- **Adapter:** `src/adapters/playstore.py` (`fetch_playstore_reviews`)
+- **Adapter:** `src/adapters/playstore.py` (`PlayStoreAdapter`; wrapper: `fetch_playstore_reviews`)
 - **Auth:** None required
 - **Implementation:** Wraps synchronous `google-play-scraper` calls via `asyncio.to_thread` to keep the event loop non-blocking.
 - **Parameters (`POST /ingest`):** `app_id` *(required)*, `lang` (`"en"`), `country` (`"in"`), `count` (`100`), `sort` (`"newest"` | `"most_relevant"` | `"rating"`).
 
 ## CSV Loader (Implemented)
-- **Adapter:** `src/adapters/csv_loader.py` (`load_csv_reviews`, `parse_csv_reviews`)
+- **Adapter:** `src/adapters/csv_loader.py` (`CsvReviewAdapter`; wrappers: `load_csv_reviews`, `parse_csv_reviews`)
 - **Auth:** None required
 - **Features:** Case-insensitive header alias matching (`id`/`review_id`, `author`/`user`/`reviewer`, `rating`/`score`/`stars`, `text`/`review`/`content`/`comment`/`body`, `timestamp`/`date`/`created_at`), custom `column_map` overrides, UTF-8 BOM handling, and deterministic SHA-256 fallback IDs when no ID column is present.
 - **Parameters (`POST /ingest`):** `csv_content` **or** `file_path` *(one required)*, `source_label` (`"csv"`), `column_map` (dict), `encoding` (`"utf-8"`).
@@ -36,8 +36,8 @@ All adapters live under `src/adapters/`, use `async`/`await` (or wrap blocking c
 
 ## Adding a Custom Adapter
 1. Create `src/adapters/<source>.py`.
-2. Implement `async def fetch_<source>_reviews(...) -> list[RawReview]`, mapping fields to `RawReview` (`source`, `review_id`, `author`, `rating`, `text`, `timestamp`).
+2. Subclass `BaseReviewAdapter` (`src/adapters/base.py`), set `source_name`, and implement `async def fetch(self, **params) -> list[RawReview]`, mapping fields to `RawReview` (`source`, `review_id`, `author`, `rating`, `text`, `timestamp`).
 3. Wrap any blocking I/O in `asyncio.to_thread`.
-4. Export the function from `src/adapters/__init__.py`.
-5. Register the new source in `IngestRequest.source` (`src/schemas.py`) and dispatch to it in `src/main.py`.
+4. Export the adapter class from `src/adapters/__init__.py` and register it in `build_default_registry()` (`src/adapters/registry.py`).
+5. Add the new source name to `IngestRequest.source` (`src/schemas.py`).
 6. Add mocked offline unit tests in `tests/test_adapters.py`.

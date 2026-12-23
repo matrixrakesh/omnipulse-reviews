@@ -9,21 +9,9 @@ import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
-from src.adapters import (
-    fetch_appstore_reviews,
-    fetch_playstore_reviews,
-    load_csv_reviews,
-    parse_csv_reviews,
-)
+from src.adapters import AdapterRegistry, build_default_registry
 from src.config import Settings
-from src.pipeline import (
-    LLMClient,
-    OpenAICompatibleLLMClient,
-    aggregate_insights,
-    analyze_reviews,
-    deduplicate_reviews,
-    stream_manager_summary,
-)
+from src.pipeline import LLMClient, OpenAICompatibleLLMClient, ReviewPipeline
 from src.schemas import (
     AnalysisResult,
     AnalyzeRequest,
@@ -31,7 +19,7 @@ from src.schemas import (
     IngestionResult,
     IngestRequest,
 )
-from src.store import ReviewStore, create_store
+from src.store import BaseReviewStore, create_store
 
 logger = logging.getLogger("omnipulse.api")
 
@@ -49,11 +37,24 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = Settings()
     _configure_logging(settings.log_level)
     store = create_store(settings)
+    adapter_registry = build_default_registry()
     llm_client = OpenAICompatibleLLMClient.from_settings(settings)
+    pipeline = (
+        ReviewPipeline(
+            llm_client=llm_client,
+            store=store,
+            max_concurrency=settings.llm_max_concurrency,
+            max_retries=settings.llm_max_retries,
+        )
+        if llm_client is not None
+        else None
+    )
 
     app.state.settings = settings
     app.state.store = store
+    app.state.adapter_registry = adapter_registry
     app.state.llm_client = llm_client
+    app.state.pipeline = pipeline
     try:
         yield
     finally:
@@ -81,12 +82,20 @@ def get_settings(request: Request) -> Settings:
     return settings
 
 
-def get_store(request: Request) -> ReviewStore:
-    store: Optional[ReviewStore] = getattr(request.app.state, "store", None)
+def get_store(request: Request) -> BaseReviewStore:
+    store: Optional[BaseReviewStore] = getattr(request.app.state, "store", None)
     if store is None:
         store = create_store(get_settings(request))
         request.app.state.store = store
     return store
+
+
+def get_adapter_registry(request: Request) -> AdapterRegistry:
+    registry: Optional[AdapterRegistry] = getattr(request.app.state, "adapter_registry", None)
+    if registry is None:
+        registry = build_default_registry()
+        request.app.state.adapter_registry = registry
+    return registry
 
 
 def get_llm_client(request: Request) -> Optional[LLMClient]:
@@ -97,6 +106,31 @@ def get_llm_client(request: Request) -> Optional[LLMClient]:
     return request.app.state.llm_client
 
 
+def get_pipeline(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+    store: BaseReviewStore = Depends(get_store),
+    llm_client: Optional[LLMClient] = Depends(get_llm_client),
+) -> Optional[ReviewPipeline]:
+    if llm_client is None:
+        return None
+    state_pipeline: Optional[ReviewPipeline] = getattr(request.app.state, "pipeline", None)
+    if (
+        state_pipeline is not None
+        and state_pipeline.llm_client is llm_client
+        and state_pipeline.store is store
+        and state_pipeline.max_concurrency == settings.llm_max_concurrency
+        and state_pipeline.max_retries == settings.llm_max_retries
+    ):
+        return state_pipeline
+    return ReviewPipeline(
+        llm_client=llm_client,
+        store=store,
+        max_concurrency=settings.llm_max_concurrency,
+        max_retries=settings.llm_max_retries,
+    )
+
+
 def _sse_event(event: str, payload: Dict[str, object]) -> str:
     return f"event: {event}\ndata: {json.dumps(payload)}\n\n"
 
@@ -104,7 +138,7 @@ def _sse_event(event: str, payload: Dict[str, object]) -> str:
 @app.get("/health", response_model=HealthResponse)
 async def health(
     settings: Settings = Depends(get_settings),
-    store: ReviewStore = Depends(get_store),
+    store: BaseReviewStore = Depends(get_store),
     llm_client: Optional[LLMClient] = Depends(get_llm_client),
 ) -> HealthResponse:
     """Return service health, backend info, and stored record counts."""
@@ -121,56 +155,12 @@ async def health(
 @app.post("/ingest", response_model=IngestionResult)
 async def ingest(
     payload: IngestRequest,
-    store: ReviewStore = Depends(get_store),
+    store: BaseReviewStore = Depends(get_store),
+    registry: AdapterRegistry = Depends(get_adapter_registry),
 ) -> IngestionResult:
-    """Fetch reviews from a configured adapter, normalize to RawReview, and deduplicate."""
-    params = payload.params
+    """Fetch reviews from a registered adapter, normalize to RawReview, and deduplicate."""
     try:
-        if payload.source == "apple_appstore":
-            app_id = params.get("app_id")
-            if not app_id:
-                raise ValueError("params.app_id is required for apple_appstore ingestion.")
-            fetched = await fetch_appstore_reviews(
-                app_id=str(app_id),
-                country=str(params.get("country", "in")),
-                timeout=float(params.get("timeout", 10.0)),
-            )
-        elif payload.source == "google_play":
-            app_id = params.get("app_id")
-            if not app_id:
-                raise ValueError("params.app_id is required for google_play ingestion.")
-            fetched = await fetch_playstore_reviews(
-                app_id=str(app_id),
-                lang=str(params.get("lang", "en")),
-                country=str(params.get("country", "in")),
-                count=int(params.get("count", 100)),
-                sort=str(params.get("sort", "newest")),
-            )
-        elif payload.source == "csv":
-            csv_content = params.get("csv_content")
-            file_path = params.get("file_path")
-            source_label = str(params.get("source_label", "csv"))
-            column_map = params.get("column_map")
-            if column_map is not None and not isinstance(column_map, dict):
-                raise ValueError("params.column_map must be a JSON object.")
-
-            if csv_content is not None:
-                fetched = parse_csv_reviews(
-                    str(csv_content),
-                    source=source_label,
-                    column_map=column_map,
-                )
-            elif file_path is not None:
-                fetched = await load_csv_reviews(
-                    file_path=str(file_path),
-                    source=source_label,
-                    column_map=column_map,
-                    encoding=str(params.get("encoding", "utf-8")),
-                )
-            else:
-                raise ValueError("CSV ingestion requires params.csv_content or params.file_path.")
-        else:
-            raise ValueError(f"Unsupported source: {payload.source}")
+        fetched = await registry.fetch(payload.source, **payload.params)
     except (ValueError, TypeError, FileNotFoundError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except httpx.HTTPError as exc:
@@ -179,12 +169,13 @@ async def ingest(
         logger.exception("Adapter fetch failed", extra={"source": payload.source})
         raise HTTPException(status_code=502, detail=f"Adapter error: {exc}") from exc
 
-    new_reviews, duplicate_count = deduplicate_reviews(fetched, store=store)
+    unique, batch_duplicates = ReviewPipeline.deduplicate_in_batch(fetched)
+    new_reviews, store_duplicates = store.save_reviews(unique)
     return IngestionResult(
         source=payload.source,
         fetched_count=len(fetched),
         new_count=len(new_reviews),
-        duplicate_count=duplicate_count,
+        duplicate_count=batch_duplicates + store_duplicates,
         reviews=new_reviews,
     )
 
@@ -192,33 +183,28 @@ async def ingest(
 @app.post("/analyze", response_model=AnalysisResult)
 async def analyze(
     payload: AnalyzeRequest,
-    settings: Settings = Depends(get_settings),
-    store: ReviewStore = Depends(get_store),
-    llm_client: Optional[LLMClient] = Depends(get_llm_client),
+    store: BaseReviewStore = Depends(get_store),
+    pipeline: Optional[ReviewPipeline] = Depends(get_pipeline),
 ) -> AnalysisResult:
     """Run bounded async LLM classification and return aggregated metrics and insights."""
-    if llm_client is None:
+    if pipeline is None:
         raise HTTPException(
             status_code=503,
             detail="LLM API key is not configured. Set LLM_API_KEY (or provider key) in .env.",
         )
 
-    if payload.reviews is not None:
-        target_reviews = payload.reviews
-    else:
-        target_reviews = store.list_reviews(
+    target_reviews = (
+        payload.reviews
+        if payload.reviews is not None
+        else store.list_reviews(
             source=payload.source,
             limit=payload.limit,
             only_unanalyzed=payload.only_unanalyzed,
         )
-
-    max_concurrency = payload.max_concurrency or settings.llm_max_concurrency
-    return await analyze_reviews(
+    )
+    return await pipeline.analyze_reviews(
         target_reviews,
-        llm_client,
-        store=store,
-        max_concurrency=max_concurrency,
-        max_retries=settings.llm_max_retries,
+        max_concurrency=payload.max_concurrency,
     )
 
 
@@ -226,11 +212,11 @@ async def analyze(
 async def summary_stream(
     request: Request,
     source: Optional[str] = Query(default=None),
-    store: ReviewStore = Depends(get_store),
-    llm_client: Optional[LLMClient] = Depends(get_llm_client),
+    store: BaseReviewStore = Depends(get_store),
+    pipeline: Optional[ReviewPipeline] = Depends(get_pipeline),
 ) -> StreamingResponse:
     """Stream a stakeholder summary via Server-Sent Events (SSE)."""
-    if llm_client is None:
+    if pipeline is None:
         raise HTTPException(
             status_code=503,
             detail="LLM API key is not configured. Set LLM_API_KEY (or provider key) in .env.",
@@ -240,11 +226,11 @@ async def summary_stream(
     dlq = store.list_dlq(include_resolved=False)
     if source is not None:
         dlq = [record for record in dlq if record.review.source == source]
-    metrics = aggregate_insights(insights, dlq=dlq)
+    metrics = pipeline.aggregate_insights(insights, dlq=dlq)
 
     async def event_generator() -> AsyncIterator[str]:
         try:
-            async for chunk in stream_manager_summary(metrics, insights, llm_client):
+            async for chunk in pipeline.stream_manager_summary(metrics, insights):
                 if await request.is_disconnected():
                     logger.info("SSE client disconnected during summary stream")
                     return

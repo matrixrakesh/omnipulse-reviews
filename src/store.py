@@ -3,9 +3,10 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from abc import ABC, abstractmethod
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Protocol, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from src.config import Settings
 from src.schemas import AnalyzedReview, DeadLetterRecord, RawReview, ReviewInsight
@@ -15,49 +16,59 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-class ReviewStore(Protocol):
-    """Persistence and deduplication interface for reviews, insights, and DLQ records."""
+class BaseReviewStore(ABC):
+    """Abstract persistence and deduplication interface for reviews, insights, and DLQ records."""
 
+    @abstractmethod
     def save_reviews(self, reviews: List[RawReview]) -> Tuple[List[RawReview], int]:
         """Persist reviews deduplicated by (source, review_id).
 
         Returns (new_reviews, duplicate_count).
         """
-        ...
 
+    @abstractmethod
     def list_reviews(
         self,
         source: Optional[str] = None,
         limit: Optional[int] = None,
         only_unanalyzed: bool = False,
     ) -> List[RawReview]:
-        ...
+        """List stored reviews with optional source, limit, and unanalyzed filters."""
 
+    @abstractmethod
     def save_insights(self, items: List[AnalyzedReview]) -> None:
-        ...
+        """Upsert analyzed review insights and mark matching open DLQ records resolved."""
 
+    @abstractmethod
     def list_insights(
         self,
         source: Optional[str] = None,
         limit: Optional[int] = None,
     ) -> List[AnalyzedReview]:
-        ...
+        """List stored insights ordered deterministically by updated_at descending."""
 
+    @abstractmethod
     def save_dlq(self, records: List[DeadLetterRecord]) -> None:
-        ...
+        """Upsert dead-letter records deduplicated by (source, review_id)."""
 
+    @abstractmethod
     def list_dlq(
         self,
         limit: Optional[int] = None,
         include_resolved: bool = True,
     ) -> List[DeadLetterRecord]:
-        ...
+        """List dead-letter records ordered by updated_at descending."""
 
+    @abstractmethod
     def counts(self) -> Dict[str, int]:
-        ...
+        """Return counts of reviews, insights, and unresolved DLQ records."""
 
 
-class InMemoryReviewStore:
+# Backward-compatible type alias for existing imports
+ReviewStore = BaseReviewStore
+
+
+class InMemoryReviewStore(BaseReviewStore):
     """Thread-safe in-memory store useful for tests and ephemeral runs."""
 
     def __init__(self) -> None:
@@ -189,7 +200,7 @@ class InMemoryReviewStore:
             }
 
 
-class SQLiteReviewStore:
+class SQLiteReviewStore(BaseReviewStore):
     """SQLite-backed store with (source, review_id) deduplication."""
 
     def __init__(self, db_path: str | Path = "data/omnipulse.db") -> None:

@@ -291,3 +291,34 @@ async def test_client_aclose_and_token_usage_logging(sample_reviews, monkeypatch
     mock_close.assert_awaited_once()
 
 
+@pytest.mark.asyncio
+async def test_review_pipeline_class_directly(sample_reviews, memory_store):
+    from src.pipeline import ReviewPipeline
+
+    fake = FakeLLMClient(summary_chunks=["Pipeline ", "summary."])
+    pipeline = ReviewPipeline(
+        llm_client=fake,
+        store=memory_store,
+        max_concurrency=2,
+        max_retries=2,
+        retry_min_wait=0.001,
+        retry_max_wait=0.005,
+    )
+
+    new_items, dups = pipeline.deduplicate_reviews([*sample_reviews, sample_reviews[0]])
+    assert len(new_items) == 3
+    assert dups == 1
+
+    result = await pipeline.analyze_reviews(new_items)
+    assert result.metrics.analyzed_count == 3
+    assert result.metrics.dlq_count == 0
+    assert memory_store.counts()["insights"] == 3
+
+    metrics = ReviewPipeline.aggregate_insights(result.insights, dlq=result.dlq)
+    assert metrics.analyzed_count == 3
+
+    chunks = [chunk async for chunk in pipeline.stream_manager_summary(metrics, result.insights)]
+    assert "".join(chunks) == "Pipeline summary."
+
+
+

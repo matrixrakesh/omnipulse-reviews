@@ -30,12 +30,18 @@ Core extraction output (`ReviewInsight`):
 - `actionable_summary`: concise one-sentence summary (`max_length=180`)
 
 ## 2. Deduplication & Persistence (`src/store.py`)
-Both `InMemoryReviewStore` and `SQLiteReviewStore` (WAL mode with automatic legacy schema migration) implement the `ReviewStore` protocol:
+`InMemoryReviewStore` and `SQLiteReviewStore` (WAL mode with automatic legacy schema migration) inherit from `BaseReviewStore(ABC)` (`ReviewStore` alias preserved for typing compatibility):
 - **Reviews:** deduplicated by composite key `(source, review_id)`.
 - **Insights:** upserted by `(source, review_id)` with `updated_at` (ISO-8601 UTC) and queried deterministically via `ORDER BY updated_at DESC`.
 - **Dead Letter Queue (DLQ):** deduplicated by `(source, review_id)` via upsert that accumulates `attempts`, records `last_error` and `updated_at`, preserves `failed_at`, and automatically sets `resolved_at` when a later analysis succeeds.
 
-## 3. Concurrency, Reliability & LLM Abstraction (`src/pipeline.py`)
+## 3. Adapters & Registry (`src/adapters/`)
+- `BaseReviewAdapter(ABC)` (`src/adapters/base.py`) defines `source_name` and `async def fetch(**params) -> list[RawReview]`.
+- Concrete subclasses: `AppStoreAdapter`, `PlayStoreAdapter`, and `CsvReviewAdapter` (with module-level wrapper functions preserved for backward compatibility).
+- `AdapterRegistry` (`src/adapters/registry.py`) maps canonical source names to adapter instances so `POST /ingest` dispatches dynamically without `if/elif` chains.
+
+## 4. Pipeline & LLM Abstraction (`src/pipeline.py`)
+- **`ReviewPipeline`** encapsulates deduplication (`deduplicate_in_batch`, `deduplicate_reviews`), bounded async classification (`_classify_one`, `analyze_reviews`), metric aggregation (`@staticmethod aggregate_insights`), and summary streaming (`stream_manager_summary`). Module-level wrapper functions delegate to `ReviewPipeline`.
 - **Bounded concurrency:** `asyncio.Semaphore` caps in-flight outbound LLM requests to stay within rate limits.
 - **Retries:** `tenacity.AsyncRetrying` applies exponential backoff with jitter only for transient network/429/5xx errors.
 - **Schema enforcement:** `_strict_insight_schema()` recursively enforces `additionalProperties: False` and complete `required` lists across nested objects, arrays, `anyOf`, and `$defs`. If a provider rejects `json_schema`, `OpenAICompatibleLLMClient` falls back to `json_object` mode with strict Pydantic validation.
@@ -43,6 +49,7 @@ Both `InMemoryReviewStore` and `SQLiteReviewStore` (WAL mode with automatic lega
 - **Provider-agnostic:** works with Gemini, Groq, OpenAI, or any OpenAI-compatible endpoint via `src/config.py` / `.env`.
 - **Observability:** `async_timer` logs operation duration/status using `time.perf_counter()`, and `_log_token_usage()` emits structured `llm_usage` JSON logs when providers return token counts.
 
-## 4. API & Streaming Lifecycle (`src/main.py`)
-- FastAPI `lifespan` initializes configuration, store, and optional LLM client, and cleanly awaits `llm_client.aclose()` before closing the store on shutdown.
+## 5. API & Streaming Lifecycle (`src/main.py`)
+- FastAPI `lifespan` initializes `Settings`, `BaseReviewStore`, `AdapterRegistry`, optional `OpenAICompatibleLLMClient`, and `ReviewPipeline` on `app.state`, and cleanly awaits `llm_client.aclose()` before closing the store on shutdown.
+- Dependencies (`get_settings`, `get_store`, `get_adapter_registry`, `get_llm_client`, `get_pipeline`) are injected via `Depends(...)` so endpoints stay thin and easy to override in tests.
 - `GET /summary/stream` streams Server-Sent Events (`chunk`, `done`, `error`) and polls `request.is_disconnected()` to stop generation early when a client closes the connection.

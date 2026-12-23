@@ -39,7 +39,7 @@ from src.schemas import (
     RawReview,
     ReviewInsight,
 )
-from src.store import ReviewStore
+from src.store import BaseReviewStore
 
 logger = logging.getLogger("omnipulse.pipeline")
 telemetry_logger = logging.getLogger("omnipulse.telemetry")
@@ -115,30 +115,6 @@ def async_timer(
     return decorator
 
 
-def deduplicate_reviews(
-    reviews: List[RawReview],
-    store: Optional[ReviewStore] = None,
-) -> Tuple[List[RawReview], int]:
-    """Deduplicate reviews by (source, review_id) in-batch and optionally against a store."""
-    seen: set[Tuple[str, str]] = set()
-    unique: List[RawReview] = []
-    batch_duplicates = 0
-
-    for review in reviews:
-        key = (review.source, review.review_id)
-        if key in seen:
-            batch_duplicates += 1
-            continue
-        seen.add(key)
-        unique.append(review)
-
-    if store is None:
-        return unique, batch_duplicates
-
-    new_reviews, store_duplicates = store.save_reviews(unique)
-    return new_reviews, batch_duplicates + store_duplicates
-
-
 def _enforce_strict_schema(node: Any) -> Any:
     if isinstance(node, list):
         return [_enforce_strict_schema(item) for item in node]
@@ -204,10 +180,6 @@ class LLMClient(Protocol):
     """Provider-agnostic LLM client interface."""
 
     model: str
-
-    async def aclose(self) -> None:
-        """Close the underlying async HTTP/OpenAI client cleanly."""
-        await self._client.close()
 
     async def classify_review(self, review: RawReview) -> ReviewInsight:
         ...
@@ -355,60 +327,242 @@ class OpenAICompatibleLLMClient:
                 yield delta.content
 
 
+class ReviewPipeline:
+    """Orchestrates deduplication, bounded async extraction, DLQ isolation, aggregation, and streaming."""
+
+    def __init__(
+        self,
+        llm_client: LLMClient,
+        store: Optional[BaseReviewStore] = None,
+        *,
+        max_concurrency: int = 5,
+        max_retries: int = 3,
+        retry_min_wait: float = 0.5,
+        retry_max_wait: float = 8.0,
+    ) -> None:
+        self.llm_client = llm_client
+        self.store = store
+        self.max_concurrency = max(1, max_concurrency)
+        self.max_retries = max(1, max_retries)
+        self.retry_min_wait = retry_min_wait
+        self.retry_max_wait = retry_max_wait
+
+    @staticmethod
+    def deduplicate_in_batch(reviews: List[RawReview]) -> Tuple[List[RawReview], int]:
+        """Deduplicate reviews within a single list by (source, review_id)."""
+        seen: set[Tuple[str, str]] = set()
+        unique: List[RawReview] = []
+        duplicates = 0
+
+        for review in reviews:
+            key = (review.source, review.review_id)
+            if key in seen:
+                duplicates += 1
+                continue
+            seen.add(key)
+            unique.append(review)
+
+        return unique, duplicates
+
+    def deduplicate_reviews(
+        self,
+        reviews: List[RawReview],
+        store: Optional[BaseReviewStore] = None,
+    ) -> Tuple[List[RawReview], int]:
+        """Deduplicate reviews by (source, review_id) in-batch and against the store."""
+        unique, batch_duplicates = self.deduplicate_in_batch(reviews)
+        target_store = store if store is not None else self.store
+        if target_store is None:
+            return unique, batch_duplicates
+
+        new_reviews, store_duplicates = target_store.save_reviews(unique)
+        return new_reviews, batch_duplicates + store_duplicates
+
+    @staticmethod
+    def aggregate_insights(
+        insights: List[AnalyzedReview],
+        dlq: Optional[List[DeadLetterRecord]] = None,
+        total_reviews: Optional[int] = None,
+    ) -> AggregatedMetrics:
+        """Aggregate sentiment, issue, urgency counts, high-urgency items, and follow-up queue."""
+        sentiment_counts: Dict[str, int] = {}
+        issue_counts: Dict[str, int] = {}
+        urgency_counts: Dict[str, int] = {}
+        high_urgency_items: List[AnalyzedReview] = []
+        followup_queue: List[AnalyzedReview] = []
+
+        for item in insights:
+            sentiment = item.insight.sentiment
+            sentiment_counts[sentiment] = sentiment_counts.get(sentiment, 0) + 1
+
+            urgency = item.insight.urgency
+            urgency_counts[urgency] = urgency_counts.get(urgency, 0) + 1
+
+            for issue in item.insight.issues:
+                issue_counts[issue] = issue_counts.get(issue, 0) + 1
+
+            if urgency == "high":
+                high_urgency_items.append(item)
+            if item.insight.requires_followup:
+                followup_queue.append(item)
+
+        dlq_list = dlq or []
+        computed_total = total_reviews if total_reviews is not None else len(insights) + len(dlq_list)
+        return AggregatedMetrics(
+            total_reviews=computed_total,
+            analyzed_count=len(insights),
+            dlq_count=len(dlq_list),
+            sentiment_counts=sentiment_counts,
+            issue_counts=issue_counts,
+            urgency_counts=urgency_counts,
+            high_urgency_items=high_urgency_items,
+            followup_queue=followup_queue,
+        )
+
+    @staticmethod
+    def _select_sample_insights(
+        insights: List[AnalyzedReview],
+        max_samples: int = 15,
+    ) -> List[AnalyzedReview]:
+        urgency_rank = {"high": 0, "medium": 1, "low": 2}
+        ordered = sorted(
+            insights,
+            key=lambda item: (
+                urgency_rank.get(item.insight.urgency, 3),
+                0 if item.insight.requires_followup else 1,
+            ),
+        )
+        return ordered[:max_samples]
+
+    async def stream_manager_summary(
+        self,
+        metrics: AggregatedMetrics,
+        insights: List[AnalyzedReview],
+        max_samples: int = 15,
+    ) -> AsyncIterator[str]:
+        """Stream a concise stakeholder summary generated from aggregated metrics."""
+        samples = self._select_sample_insights(insights, max_samples=max_samples)
+        async for chunk in self.llm_client.stream_summary(metrics, samples):
+            if chunk:
+                yield chunk
+
+    async def _classify_one(
+        self,
+        review: RawReview,
+        semaphore: asyncio.Semaphore,
+        max_retries: int,
+    ) -> Tuple[Optional[AnalyzedReview], Optional[DeadLetterRecord]]:
+        async with semaphore:
+            start = time.perf_counter()
+            attempts = 0
+            try:
+                async for attempt in AsyncRetrying(
+                    stop=stop_after_attempt(max_retries),
+                    wait=wait_exponential_jitter(
+                        multiplier=self.retry_min_wait, max=self.retry_max_wait
+                    ),
+                    retry=retry_if_exception_type(TRANSIENT_EXCEPTIONS),
+                    reraise=True,
+                ):
+                    with attempt:
+                        attempts += 1
+                        raw_insight = await self.llm_client.classify_review(review)
+                        insight = (
+                            raw_insight
+                            if isinstance(raw_insight, ReviewInsight)
+                            else ReviewInsight.model_validate(raw_insight)
+                        )
+                latency_ms = round((time.perf_counter() - start) * 1000, 3)
+                now = _utc_now_iso()
+                analyzed = AnalyzedReview(
+                    review=review,
+                    insight=insight,
+                    latency_ms=latency_ms,
+                    model=self.llm_client.model,
+                    analyzed_at=now,
+                    updated_at=now,
+                )
+                return analyzed, None
+            except (ValidationError, json.JSONDecodeError, Exception) as exc:
+                error_msg = str(exc)[:500]
+                now = _utc_now_iso()
+                logger.warning(
+                    "Review routed to DLQ",
+                    extra={
+                        "event": "dlq_enqueued",
+                        "source": review.source,
+                        "review_id": review.review_id,
+                        "error_type": type(exc).__name__,
+                        "attempts": max(attempts, 1),
+                    },
+                )
+                dlq_record = DeadLetterRecord(
+                    review=review,
+                    error_type=type(exc).__name__,
+                    error_message=error_msg,
+                    last_error=error_msg,
+                    attempts=max(attempts, 1),
+                    failed_at=now,
+                    updated_at=now,
+                )
+                return None, dlq_record
+
+    @async_timer("analyze_reviews")
+    async def analyze_reviews(
+        self,
+        reviews: List[RawReview],
+        *,
+        max_concurrency: Optional[int] = None,
+        max_retries: Optional[int] = None,
+    ) -> AnalysisResult:
+        """Analyze a batch of reviews with bounded concurrency, retries, and DLQ isolation."""
+        deduped_reviews, _ = self.deduplicate_in_batch(reviews)
+        concurrency = max(1, max_concurrency if max_concurrency is not None else self.max_concurrency)
+        retries = max(1, max_retries if max_retries is not None else self.max_retries)
+        semaphore = asyncio.Semaphore(concurrency)
+
+        tasks = [
+            self._classify_one(review=review, semaphore=semaphore, max_retries=retries)
+            for review in deduped_reviews
+        ]
+        results = await asyncio.gather(*tasks)
+
+        insights: List[AnalyzedReview] = []
+        dlq: List[DeadLetterRecord] = []
+        for analyzed, dlq_record in results:
+            if analyzed is not None:
+                insights.append(analyzed)
+            elif dlq_record is not None:
+                dlq.append(dlq_record)
+
+        if self.store is not None:
+            if insights:
+                self.store.save_insights(insights)
+            if dlq:
+                self.store.save_dlq(dlq)
+
+        metrics = self.aggregate_insights(insights, dlq=dlq, total_reviews=len(deduped_reviews))
+        return AnalysisResult(metrics=metrics, insights=insights, dlq=dlq)
+
+
+# Backward-compatible module-level wrappers delegating to ReviewPipeline
+def deduplicate_reviews(
+    reviews: List[RawReview],
+    store: Optional[BaseReviewStore] = None,
+) -> Tuple[List[RawReview], int]:
+    unique, batch_duplicates = ReviewPipeline.deduplicate_in_batch(reviews)
+    if store is None:
+        return unique, batch_duplicates
+    new_reviews, store_duplicates = store.save_reviews(unique)
+    return new_reviews, batch_duplicates + store_duplicates
+
+
 def aggregate_insights(
     insights: List[AnalyzedReview],
     dlq: Optional[List[DeadLetterRecord]] = None,
     total_reviews: Optional[int] = None,
 ) -> AggregatedMetrics:
-    """Aggregate sentiment, issue, urgency counts, high-urgency items, and follow-up queue."""
-    sentiment_counts: Dict[str, int] = {}
-    issue_counts: Dict[str, int] = {}
-    urgency_counts: Dict[str, int] = {}
-    high_urgency_items: List[AnalyzedReview] = []
-    followup_queue: List[AnalyzedReview] = []
-
-    for item in insights:
-        sentiment = item.insight.sentiment
-        sentiment_counts[sentiment] = sentiment_counts.get(sentiment, 0) + 1
-
-        urgency = item.insight.urgency
-        urgency_counts[urgency] = urgency_counts.get(urgency, 0) + 1
-
-        for issue in item.insight.issues:
-            issue_counts[issue] = issue_counts.get(issue, 0) + 1
-
-        if urgency == "high":
-            high_urgency_items.append(item)
-        if item.insight.requires_followup:
-            followup_queue.append(item)
-
-    dlq_list = dlq or []
-    computed_total = total_reviews if total_reviews is not None else len(insights) + len(dlq_list)
-    return AggregatedMetrics(
-        total_reviews=computed_total,
-        analyzed_count=len(insights),
-        dlq_count=len(dlq_list),
-        sentiment_counts=sentiment_counts,
-        issue_counts=issue_counts,
-        urgency_counts=urgency_counts,
-        high_urgency_items=high_urgency_items,
-        followup_queue=followup_queue,
-    )
-
-
-def _select_sample_insights(
-    insights: List[AnalyzedReview],
-    max_samples: int = 15,
-) -> List[AnalyzedReview]:
-    urgency_rank = {"high": 0, "medium": 1, "low": 2}
-    ordered = sorted(
-        insights,
-        key=lambda item: (
-            urgency_rank.get(item.insight.urgency, 3),
-            0 if item.insight.requires_followup else 1,
-        ),
-    )
-    return ordered[:max_samples]
+    return ReviewPipeline.aggregate_insights(insights, dlq=dlq, total_reviews=total_reviews)
 
 
 async def stream_manager_summary(
@@ -417,116 +571,27 @@ async def stream_manager_summary(
     llm_client: LLMClient,
     max_samples: int = 15,
 ) -> AsyncIterator[str]:
-    """Stream a concise stakeholder summary generated from aggregated metrics."""
-    samples = _select_sample_insights(insights, max_samples=max_samples)
-    async for chunk in llm_client.stream_summary(metrics, samples):
-        if chunk:
-            yield chunk
+    pipeline = ReviewPipeline(llm_client)
+    async for chunk in pipeline.stream_manager_summary(metrics, insights, max_samples=max_samples):
+        yield chunk
 
 
-async def _classify_one(
-    review: RawReview,
-    llm_client: LLMClient,
-    semaphore: asyncio.Semaphore,
-    max_retries: int,
-    retry_min_wait: float,
-    retry_max_wait: float,
-) -> Tuple[Optional[AnalyzedReview], Optional[DeadLetterRecord]]:
-    async with semaphore:
-        start = time.perf_counter()
-        attempts = 0
-        try:
-            async for attempt in AsyncRetrying(
-                stop=stop_after_attempt(max_retries),
-                wait=wait_exponential_jitter(multiplier=retry_min_wait, max=retry_max_wait),
-                retry=retry_if_exception_type(TRANSIENT_EXCEPTIONS),
-                reraise=True,
-            ):
-                with attempt:
-                    attempts += 1
-                    raw_insight = await llm_client.classify_review(review)
-                    insight = (
-                        raw_insight
-                        if isinstance(raw_insight, ReviewInsight)
-                        else ReviewInsight.model_validate(raw_insight)
-                    )
-            latency_ms = round((time.perf_counter() - start) * 1000, 3)
-            now = _utc_now_iso()
-            analyzed = AnalyzedReview(
-                review=review,
-                insight=insight,
-                latency_ms=latency_ms,
-                model=llm_client.model,
-                analyzed_at=now,
-                updated_at=now,
-            )
-            return analyzed, None
-        except (ValidationError, json.JSONDecodeError, Exception) as exc:
-            error_msg = str(exc)[:500]
-            now = _utc_now_iso()
-            logger.warning(
-                "Review routed to DLQ",
-                extra={
-                    "event": "dlq_enqueued",
-                    "source": review.source,
-                    "review_id": review.review_id,
-                    "error_type": type(exc).__name__,
-                    "attempts": max(attempts, 1),
-                },
-            )
-            dlq_record = DeadLetterRecord(
-                review=review,
-                error_type=type(exc).__name__,
-                error_message=error_msg,
-                last_error=error_msg,
-                attempts=max(attempts, 1),
-                failed_at=now,
-                updated_at=now,
-            )
-            return None, dlq_record
-
-
-@async_timer("analyze_reviews")
 async def analyze_reviews(
     reviews: List[RawReview],
     llm_client: LLMClient,
-    store: Optional[ReviewStore] = None,
+    store: Optional[BaseReviewStore] = None,
     *,
     max_concurrency: int = 5,
     max_retries: int = 3,
     retry_min_wait: float = 0.5,
     retry_max_wait: float = 8.0,
 ) -> AnalysisResult:
-    """Analyze a batch of reviews with bounded concurrency, retries, and DLQ isolation."""
-    deduped_reviews, _ = deduplicate_reviews(reviews, store=None)
-    semaphore = asyncio.Semaphore(max(1, max_concurrency))
-
-    tasks = [
-        _classify_one(
-            review=review,
-            llm_client=llm_client,
-            semaphore=semaphore,
-            max_retries=max_retries,
-            retry_min_wait=retry_min_wait,
-            retry_max_wait=retry_max_wait,
-        )
-        for review in deduped_reviews
-    ]
-    results = await asyncio.gather(*tasks)
-
-    insights: List[AnalyzedReview] = []
-    dlq: List[DeadLetterRecord] = []
-    for analyzed, dlq_record in results:
-        if analyzed is not None:
-            insights.append(analyzed)
-        elif dlq_record is not None:
-            dlq.append(dlq_record)
-
-    if store is not None:
-        if insights:
-            store.save_insights(insights)
-        if dlq:
-            store.save_dlq(dlq)
-
-    metrics = aggregate_insights(insights, dlq=dlq, total_reviews=len(deduped_reviews))
-    return AnalysisResult(metrics=metrics, insights=insights, dlq=dlq)
+    pipeline = ReviewPipeline(
+        llm_client=llm_client,
+        store=store,
+        max_concurrency=max_concurrency,
+        max_retries=max_retries,
+        retry_min_wait=retry_min_wait,
+        retry_max_wait=retry_max_wait,
+    )
+    return await pipeline.analyze_reviews(reviews)

@@ -49,6 +49,8 @@ omnipulse-reviews/
 │   ├── main.py
 │   └── adapters/
 │       ├── __init__.py
+│       ├── base.py
+│       ├── registry.py
 │       ├── appstore.py
 │       ├── playstore.py
 │       └── csv_loader.py

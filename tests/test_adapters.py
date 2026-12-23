@@ -213,3 +213,42 @@ async def test_csv_load_file_with_column_map(tmp_path: Path):
 def test_csv_missing_text_column_raises():
     with pytest.raises(ValueError, match="text column"):
         parse_csv_reviews("id,author\n1,Jane\n")
+
+
+@pytest.mark.asyncio
+async def test_adapter_subclasses_and_registry():
+    from src.adapters import (
+        AdapterRegistry,
+        AppStoreAdapter,
+        BaseReviewAdapter,
+        CsvReviewAdapter,
+        PlayStoreAdapter,
+        build_default_registry,
+    )
+
+    registry = build_default_registry()
+    assert registry.list_sources() == ["apple_appstore", "csv", "google_play"]
+    assert isinstance(registry.get("apple_appstore"), (BaseReviewAdapter, AppStoreAdapter))
+    assert isinstance(registry.get("google_play"), (BaseReviewAdapter, PlayStoreAdapter))
+    assert isinstance(registry.get("csv"), (BaseReviewAdapter, CsvReviewAdapter))
+
+    csv_reviews = await registry.fetch(
+        "csv",
+        csv_content="review_id,rating,text\nreg-1,5,Registry dispatch works!\n",
+    )
+    assert len(csv_reviews) == 1
+    assert csv_reviews[0].review_id == "reg-1"
+
+    custom = AdapterRegistry()
+    with pytest.raises(ValueError, match="Unsupported source"):
+        custom.get("unknown")
+
+    with pytest.raises(ValueError, match="app_id is required"):
+        await AppStoreAdapter().fetch()
+
+    with pytest.raises(ValueError, match="app_id is required"):
+        await PlayStoreAdapter().fetch()
+
+    with pytest.raises(ValueError, match="csv_content or params.file_path"):
+        await CsvReviewAdapter().fetch()
+

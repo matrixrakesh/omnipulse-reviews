@@ -9,7 +9,7 @@ Follow [INSTALL.md](INSTALL.md) to set up a Python virtual environment, install 
 ## Workflow
 
 1. Fork the repository and create a feature branch (`git checkout -b feat/your-feature`).
-2. Keep platform-specific ingestion logic isolated inside `src/adapters/`.
+2. Keep platform-specific ingestion logic isolated inside `src/adapters/` by subclassing `BaseReviewAdapter` and registering in `build_default_registry()`.
 3. Ensure every adapter returns `list[RawReview]` and uses `async`/`await` for network I/O (wrap blocking libraries with `asyncio.to_thread`).
 4. Keep prompts, schemas, and tests **domain-agnostic** (do not hardcode a single company or vertical).
 5. Preserve backward compatibility on `RawReview` and `ReviewInsight` (prefer additive optional fields).

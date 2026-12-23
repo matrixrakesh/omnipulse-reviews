@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from src.schemas import AnalyzedReview, DeadLetterRecord, RawReview, ReviewInsight
-from src.store import InMemoryReviewStore, SQLiteReviewStore
+from src.store import BaseReviewStore, InMemoryReviewStore, SQLiteReviewStore
 
 
 def _make_review(source: str, review_id: str, text: str = "Sample review") -> RawReview:
@@ -211,3 +211,16 @@ def test_sqlite_legacy_schema_migration(tmp_path: Path):
         assert dlq_items[0].updated_at == "2026-12-01T09:00:00+00:00"
     finally:
         store.close()
+
+
+def test_store_abc_contract(tmp_path: Path):
+    with pytest.raises(TypeError):
+        BaseReviewStore()  # type: ignore[abstract]
+
+    mem = InMemoryReviewStore()
+    sql = SQLiteReviewStore(tmp_path / "abc.db")
+    try:
+        assert isinstance(mem, BaseReviewStore)
+        assert isinstance(sql, BaseReviewStore)
+    finally:
+        sql.close()
