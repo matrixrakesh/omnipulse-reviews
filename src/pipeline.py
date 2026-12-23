@@ -1,0 +1,464 @@
+from __future__ import annotations
+
+import asyncio
+import functools
+import json
+import logging
+import time
+from datetime import datetime, timezone
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, ParamSpec, Protocol, Tuple, TypeVar
+
+import httpx
+import openai
+from pydantic import ValidationError
+from tenacity import (
+    AsyncRetrying,
+    retry_if_exception_type,
+    stop_after_attempt,
+    wait_exponential_jitter,
+)
+
+from src.config import Settings
+from src.schemas import (
+    AggregatedMetrics,
+    AnalysisResult,
+    AnalyzedReview,
+    DeadLetterRecord,
+    RawReview,
+    ReviewInsight,
+)
+from src.store import ReviewStore
+
+logger = logging.getLogger("omnipulse.pipeline")
+telemetry_logger = logging.getLogger("omnipulse.telemetry")
+
+P = ParamSpec("P")
+T = TypeVar("T")
+
+TRANSIENT_EXCEPTIONS = (
+    openai.RateLimitError,
+    openai.APITimeoutError,
+    openai.APIConnectionError,
+    openai.InternalServerError,
+    httpx.TransportError,
+    TimeoutError,
+    ConnectionError,
+)
+
+_CLASSIFY_SYSTEM_PROMPT = (
+    "You are a domain-agnostic review analysis engine. "
+    "Analyze the provided customer or user feedback from any product, service, or platform "
+    "and return strictly valid JSON matching the ReviewInsight schema. "
+    "Classify sentiment (positive, negative, neutral), all applicable issue labels "
+    "(delivery, quality, pricing, usability, performance, support, missing_feature_or_item, none), "
+    "urgency (high for safety, outages, billing failures, or severe frustration; otherwise medium or low), "
+    "requires_followup (true if direct support or refund investigation is warranted), "
+    "and a concise one-sentence actionable_summary under 180 characters."
+)
+
+_SUMMARY_SYSTEM_PROMPT = (
+    "You are an operations and product insights analyst summarizing multi-source customer feedback "
+    "for stakeholders. Keep the summary domain-agnostic, concise, and actionable: highlight key "
+    "sentiment trends, top recurring issue categories, urgent risks, and follow-up priorities."
+)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def async_timer(
+    operation: Optional[str] = None,
+) -> Callable[[Callable[P, Awaitable[T]]], Callable[P, Awaitable[T]]]:
+    """Async-safe timing decorator using time.perf_counter() and structured logging."""
+
+    def decorator(func: Callable[P, Awaitable[T]]) -> Callable[P, Awaitable[T]]:
+        op_name = operation or func.__qualname__
+
+        @functools.wraps(func)
+        async def wrapper(*args: P.args, **kwargs: P.kwargs) -> T:
+            start = time.perf_counter()
+            status = "ok"
+            error_type: Optional[str] = None
+            try:
+                return await func(*args, **kwargs)
+            except Exception as exc:
+                status = "error"
+                error_type = type(exc).__name__
+                raise
+            finally:
+                duration_ms = round((time.perf_counter() - start) * 1000, 3)
+                payload: Dict[str, Any] = {
+                    "event": "async_timer",
+                    "operation": op_name,
+                    "duration_ms": duration_ms,
+                    "status": status,
+                }
+                if error_type is not None:
+                    payload["error_type"] = error_type
+                telemetry_logger.info(json.dumps(payload), extra=payload)
+
+        return wrapper
+
+    return decorator
+
+
+def deduplicate_reviews(
+    reviews: List[RawReview],
+    store: Optional[ReviewStore] = None,
+) -> Tuple[List[RawReview], int]:
+    """Deduplicate reviews by (source, review_id) in-batch and optionally against a store."""
+    seen: set[Tuple[str, str]] = set()
+    unique: List[RawReview] = []
+    batch_duplicates = 0
+
+    for review in reviews:
+        key = (review.source, review.review_id)
+        if key in seen:
+            batch_duplicates += 1
+            continue
+        seen.add(key)
+        unique.append(review)
+
+    if store is None:
+        return unique, batch_duplicates
+
+    new_reviews, store_duplicates = store.save_reviews(unique)
+    return new_reviews, batch_duplicates + store_duplicates
+
+
+def _strict_insight_schema() -> Dict[str, Any]:
+    schema = ReviewInsight.model_json_schema()
+    schema["additionalProperties"] = False
+    properties = schema.get("properties", {})
+    if properties:
+        schema["required"] = list(properties.keys())
+    return schema
+
+
+def _format_review_prompt(review: RawReview) -> str:
+    rating_part = f"{review.rating}/5" if review.rating is not None else "unrated"
+    return (
+        f"Source: {review.source}\n"
+        f"Review ID: {review.review_id}\n"
+        f"Author: {review.author}\n"
+        f"Rating: {rating_part}\n"
+        f"Timestamp: {review.timestamp}\n"
+        f"Text: {review.text}"
+    )
+
+
+class LLMClient(Protocol):
+    """Provider-agnostic LLM client interface."""
+
+    model: str
+
+    async def classify_review(self, review: RawReview) -> ReviewInsight:
+        ...
+
+    def stream_summary(
+        self,
+        metrics: AggregatedMetrics,
+        sample_insights: List[AnalyzedReview],
+    ) -> AsyncIterator[str]:
+        ...
+
+
+class OpenAICompatibleLLMClient:
+    """Async OpenAI-compatible client supporting OpenAI, Groq, Gemini, and local servers."""
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        model: str,
+        base_url: Optional[str] = None,
+        timeout: float = 30.0,
+    ) -> None:
+        if not api_key:
+            raise ValueError("LLM API key must be provided via configuration/environment variables.")
+        self.model = model
+        self.base_url = base_url
+        self._client = openai.AsyncOpenAI(
+            api_key=api_key,
+            base_url=base_url,
+            timeout=timeout,
+            max_retries=0,  # Retries are controlled explicitly via tenacity in the pipeline.
+        )
+        self._schema = _strict_insight_schema()
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> Optional["OpenAICompatibleLLMClient"]:
+        """Build a client from Settings, returning None if no API key is configured."""
+        api_key = settings.resolved_api_key()
+        if not api_key:
+            return None
+        return cls(
+            api_key=api_key,
+            model=settings.resolved_model(),
+            base_url=settings.resolved_base_url(),
+            timeout=settings.llm_timeout_seconds,
+        )
+
+    async def classify_review(self, review: RawReview) -> ReviewInsight:
+        messages = [
+            {"role": "system", "content": _CLASSIFY_SYSTEM_PROMPT},
+            {"role": "user", "content": _format_review_prompt(review)},
+        ]
+        try:
+            response = await self._client.chat.completions.create(
+                model=self.model,
+                messages=messages,  # type: ignore[arg-type]
+                temperature=0.0,
+                response_format={
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "ReviewInsight",
+                        "schema": self._schema,
+                        "strict": True,
+                    },
+                },
+            )
+        except openai.BadRequestError as exc:
+            err_text = str(exc).lower()
+            if "json_schema" not in err_text and "response_format" not in err_text:
+                raise
+            schema_json = json.dumps(self._schema)
+            fallback_messages = [
+                {
+                    "role": "system",
+                    "content": f"{_CLASSIFY_SYSTEM_PROMPT}\nJSON Schema: {schema_json}",
+                },
+                {"role": "user", "content": _format_review_prompt(review)},
+            ]
+            response = await self._client.chat.completions.create(
+                model=self.model,
+                messages=fallback_messages,  # type: ignore[arg-type]
+                temperature=0.0,
+                response_format={"type": "json_object"},
+            )
+
+        content = response.choices[0].message.content or ""
+        return ReviewInsight.model_validate_json(content)
+
+    async def stream_summary(
+        self,
+        metrics: AggregatedMetrics,
+        sample_insights: List[AnalyzedReview],
+    ) -> AsyncIterator[str]:
+        samples_payload = [
+            {
+                "source": item.review.source,
+                "review_id": item.review.review_id,
+                "rating": item.review.rating,
+                "sentiment": item.insight.sentiment,
+                "issues": item.insight.issues,
+                "urgency": item.insight.urgency,
+                "requires_followup": item.insight.requires_followup,
+                "summary": item.insight.actionable_summary,
+            }
+            for item in sample_insights
+        ]
+        context = {
+            "total_reviews": metrics.total_reviews,
+            "analyzed_count": metrics.analyzed_count,
+            "dlq_count": metrics.dlq_count,
+            "sentiment_counts": metrics.sentiment_counts,
+            "issue_counts": metrics.issue_counts,
+            "urgency_counts": metrics.urgency_counts,
+            "high_urgency_count": len(metrics.high_urgency_items),
+            "followup_count": len(metrics.followup_queue),
+            "representative_insights": samples_payload,
+        }
+        stream = await self._client.chat.completions.create(
+            model=self.model,
+            messages=[
+                {"role": "system", "content": _SUMMARY_SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": (
+                        "Write a concise executive summary based on this review telemetry JSON:\n"
+                        f"{json.dumps(context)}"
+                    ),
+                },
+            ],
+            temperature=0.2,
+            stream=True,
+        )
+        async for chunk in stream:
+            if not chunk.choices:
+                continue
+            delta = chunk.choices[0].delta
+            if delta and delta.content:
+                yield delta.content
+
+
+def aggregate_insights(
+    insights: List[AnalyzedReview],
+    dlq: Optional[List[DeadLetterRecord]] = None,
+    total_reviews: Optional[int] = None,
+) -> AggregatedMetrics:
+    """Aggregate sentiment, issue, urgency counts, high-urgency items, and follow-up queue."""
+    sentiment_counts: Dict[str, int] = {}
+    issue_counts: Dict[str, int] = {}
+    urgency_counts: Dict[str, int] = {}
+    high_urgency_items: List[AnalyzedReview] = []
+    followup_queue: List[AnalyzedReview] = []
+
+    for item in insights:
+        sentiment = item.insight.sentiment
+        sentiment_counts[sentiment] = sentiment_counts.get(sentiment, 0) + 1
+
+        urgency = item.insight.urgency
+        urgency_counts[urgency] = urgency_counts.get(urgency, 0) + 1
+
+        for issue in item.insight.issues:
+            issue_counts[issue] = issue_counts.get(issue, 0) + 1
+
+        if urgency == "high":
+            high_urgency_items.append(item)
+        if item.insight.requires_followup:
+            followup_queue.append(item)
+
+    dlq_list = dlq or []
+    computed_total = total_reviews if total_reviews is not None else len(insights) + len(dlq_list)
+    return AggregatedMetrics(
+        total_reviews=computed_total,
+        analyzed_count=len(insights),
+        dlq_count=len(dlq_list),
+        sentiment_counts=sentiment_counts,
+        issue_counts=issue_counts,
+        urgency_counts=urgency_counts,
+        high_urgency_items=high_urgency_items,
+        followup_queue=followup_queue,
+    )
+
+
+def _select_sample_insights(
+    insights: List[AnalyzedReview],
+    max_samples: int = 15,
+) -> List[AnalyzedReview]:
+    urgency_rank = {"high": 0, "medium": 1, "low": 2}
+    ordered = sorted(
+        insights,
+        key=lambda item: (
+            urgency_rank.get(item.insight.urgency, 3),
+            0 if item.insight.requires_followup else 1,
+        ),
+    )
+    return ordered[:max_samples]
+
+
+async def stream_manager_summary(
+    metrics: AggregatedMetrics,
+    insights: List[AnalyzedReview],
+    llm_client: LLMClient,
+    max_samples: int = 15,
+) -> AsyncIterator[str]:
+    """Stream a concise stakeholder summary generated from aggregated metrics."""
+    samples = _select_sample_insights(insights, max_samples=max_samples)
+    async for chunk in llm_client.stream_summary(metrics, samples):
+        if chunk:
+            yield chunk
+
+
+async def _classify_one(
+    review: RawReview,
+    llm_client: LLMClient,
+    semaphore: asyncio.Semaphore,
+    max_retries: int,
+    retry_min_wait: float,
+    retry_max_wait: float,
+) -> Tuple[Optional[AnalyzedReview], Optional[DeadLetterRecord]]:
+    async with semaphore:
+        start = time.perf_counter()
+        attempts = 0
+        try:
+            async for attempt in AsyncRetrying(
+                stop=stop_after_attempt(max_retries),
+                wait=wait_exponential_jitter(multiplier=retry_min_wait, max=retry_max_wait),
+                retry=retry_if_exception_type(TRANSIENT_EXCEPTIONS),
+                reraise=True,
+            ):
+                with attempt:
+                    attempts += 1
+                    raw_insight = await llm_client.classify_review(review)
+                    insight = (
+                        raw_insight
+                        if isinstance(raw_insight, ReviewInsight)
+                        else ReviewInsight.model_validate(raw_insight)
+                    )
+            latency_ms = round((time.perf_counter() - start) * 1000, 3)
+            analyzed = AnalyzedReview(
+                review=review,
+                insight=insight,
+                latency_ms=latency_ms,
+                model=llm_client.model,
+                analyzed_at=_utc_now_iso(),
+            )
+            return analyzed, None
+        except (ValidationError, json.JSONDecodeError, Exception) as exc:
+            logger.warning(
+                "Review routed to DLQ",
+                extra={
+                    "event": "dlq_enqueued",
+                    "source": review.source,
+                    "review_id": review.review_id,
+                    "error_type": type(exc).__name__,
+                    "attempts": max(attempts, 1),
+                },
+            )
+            dlq_record = DeadLetterRecord(
+                review=review,
+                error_type=type(exc).__name__,
+                error_message=str(exc)[:500],
+                attempts=max(attempts, 1),
+                failed_at=_utc_now_iso(),
+            )
+            return None, dlq_record
+
+
+@async_timer("analyze_reviews")
+async def analyze_reviews(
+    reviews: List[RawReview],
+    llm_client: LLMClient,
+    store: Optional[ReviewStore] = None,
+    *,
+    max_concurrency: int = 5,
+    max_retries: int = 3,
+    retry_min_wait: float = 0.5,
+    retry_max_wait: float = 8.0,
+) -> AnalysisResult:
+    """Analyze a batch of reviews with bounded concurrency, retries, and DLQ isolation."""
+    deduped_reviews, _ = deduplicate_reviews(reviews, store=None)
+    semaphore = asyncio.Semaphore(max(1, max_concurrency))
+
+    tasks = [
+        _classify_one(
+            review=review,
+            llm_client=llm_client,
+            semaphore=semaphore,
+            max_retries=max_retries,
+            retry_min_wait=retry_min_wait,
+            retry_max_wait=retry_max_wait,
+        )
+        for review in deduped_reviews
+    ]
+    results = await asyncio.gather(*tasks)
+
+    insights: List[AnalyzedReview] = []
+    dlq: List[DeadLetterRecord] = []
+    for analyzed, dlq_record in results:
+        if analyzed is not None:
+            insights.append(analyzed)
+        elif dlq_record is not None:
+            dlq.append(dlq_record)
+
+    if store is not None:
+        if insights:
+            store.save_insights(insights)
+        if dlq:
+            store.save_dlq(dlq)
+
+    metrics = aggregate_insights(insights, dlq=dlq, total_reviews=len(deduped_reviews))
+    return AnalysisResult(metrics=metrics, insights=insights, dlq=dlq)
