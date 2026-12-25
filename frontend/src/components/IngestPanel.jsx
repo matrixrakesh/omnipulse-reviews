@@ -1,5 +1,13 @@
 import { useState } from "react";
-import { Download, Loader2, Sparkles } from "lucide-react";
+import {
+  Download,
+  FileSpreadsheet,
+  Loader2,
+  PlaySquare,
+  Smartphone,
+  Sparkles,
+  Store,
+} from "lucide-react";
 import { analyzeReviews, ingestReviews } from "../api/client";
 
 const DEFAULT_CSV_SAMPLE = `review_id,author,rating,text,timestamp
@@ -7,10 +15,10 @@ demo-1,Maya,1,Billing failed twice and support has not replied.,2026-12-20T10:00
 demo-2,Arjun,5,Super fast workflow and clean interface!,2026-12-21T12:00:00Z`;
 
 const SOURCE_OPTIONS = [
-  { value: "apple_appstore", label: "Apple App Store" },
-  { value: "google_play", label: "Google Play Store" },
-  { value: "csv", label: "CSV Input" },
-  { value: "youtube", label: "YouTube Comments" },
+  { value: "apple_appstore", label: "App Store", icon: Store },
+  { value: "google_play", label: "Play Store", icon: Smartphone },
+  { value: "csv", label: "CSV", icon: FileSpreadsheet },
+  { value: "youtube", label: "YouTube", icon: PlaySquare },
 ];
 
 export default function IngestPanel({ llmConfigured, onActionComplete }) {
@@ -102,29 +110,32 @@ export default function IngestPanel({ llmConfigured, onActionComplete }) {
   return (
     <section className="card">
       <div className="card-header">
-        <h3>Ingest & Analyze</h3>
-        <span className="card-subtle">Multi-source pipeline</span>
+        <div>
+          <h3>Ingest & Analyze</h3>
+          <span className="card-subtle">Pull fresh reviews & run extraction</span>
+        </div>
       </div>
 
-      <form onSubmit={handleIngest} className="stack-md">
-        <div className="field">
-          <label htmlFor="ingest-source">Data Source</label>
-          <select
-            id="ingest-source"
-            value={source}
-            onChange={(e) => {
-              setSource(e.target.value);
+      <div className="source-tabs" role="tablist" aria-label="Select data source">
+        {SOURCE_OPTIONS.map(({ value, label, icon: Icon }) => (
+          <button
+            key={value}
+            type="button"
+            role="tab"
+            aria-selected={source === value}
+            className={`source-tab ${source === value ? "active" : ""}`}
+            onClick={() => {
+              setSource(value);
               setFeedback(null);
             }}
           >
-            {SOURCE_OPTIONS.map((option) => (
-              <option key={option.value} value={option.value}>
-                {option.label}
-              </option>
-            ))}
-          </select>
-        </div>
+            <Icon size={15} />
+            <span>{label}</span>
+          </button>
+        ))}
+      </div>
 
+      <form onSubmit={handleIngest} className="stack-md">
         {source === "apple_appstore" && (
           <div className="field-row">
             <div className="field">
@@ -214,7 +225,7 @@ export default function IngestPanel({ llmConfigured, onActionComplete }) {
 
         {source === "csv" && (
           <div className="field">
-            <label htmlFor="csv-content">CSV Content</label>
+            <label htmlFor="csv-content">CSV Payload</label>
             <textarea
               id="csv-content"
               rows={4}
@@ -265,7 +276,7 @@ export default function IngestPanel({ llmConfigured, onActionComplete }) {
             </div>
             <div className="field">
               <label htmlFor="yt-key">
-                API Key <span className="muted">(optional if YOUTUBE_API_KEY is set in .env)</span>
+                API Key <span className="muted">(optional if YOUTUBE_API_KEY is in .env)</span>
               </label>
               <input
                 id="yt-key"
@@ -280,7 +291,7 @@ export default function IngestPanel({ llmConfigured, onActionComplete }) {
 
         <div className="panel-actions">
           <button type="submit" className="btn btn-primary" disabled={ingesting}>
-            {ingesting ? <Loader2 size={16} className="spin" /> : <Download size={16} />}
+            {ingesting ? <Loader2 size={15} className="spin" /> : <Download size={15} />}
             {ingesting ? "Ingesting..." : "Ingest Reviews"}
           </button>
         </div>
@@ -317,7 +328,7 @@ export default function IngestPanel({ llmConfigured, onActionComplete }) {
           onClick={handleAnalyze}
           title={!llmConfigured ? "Configure an LLM API key in .env first" : "Analyze stored reviews"}
         >
-          {analyzing ? <Loader2 size={16} className="spin" /> : <Sparkles size={16} />}
+          {analyzing ? <Loader2 size={15} className="spin" /> : <Sparkles size={15} />}
           {analyzing ? "Analyzing..." : "Run Analysis"}
         </button>
       </div>

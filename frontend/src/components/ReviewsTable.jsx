@@ -7,6 +7,21 @@ function formatLabel(value) {
     .replace(/\b\w/g, (ch) => ch.toUpperCase());
 }
 
+function getInitials(name) {
+  const parts = String(name || "A")
+    .trim()
+    .split(/\s+/)
+    .slice(0, 2);
+  return parts.map((p) => p[0]?.toUpperCase() || "").join("") || "A";
+}
+
+const AVATAR_TONES = ["av-indigo", "av-emerald", "av-violet", "av-amber", "av-sky", "av-rose"];
+function avatarTone(name) {
+  let hash = 0;
+  for (const ch of String(name || "")) hash = (hash * 31 + ch.charCodeAt(0)) % AVATAR_TONES.length;
+  return AVATAR_TONES[Math.abs(hash) % AVATAR_TONES.length];
+}
+
 export default function ReviewsTable({ insights = [], dlq = [], sources = [] }) {
   const [tab, setTab] = useState("insights");
   const [search, setSearch] = useState("");
@@ -47,7 +62,7 @@ export default function ReviewsTable({ insights = [], dlq = [], sources = [] }) 
   }, [dlq, search, sourceFilter]);
 
   return (
-    <section className="card">
+    <section className="card table-card">
       <div className="card-header table-header">
         <div className="tabs" role="tablist">
           <button
@@ -143,7 +158,7 @@ export default function ReviewsTable({ insights = [], dlq = [], sources = [] }) 
             <table>
               <thead>
                 <tr>
-                  <th>Source & Author</th>
+                  <th>Author & Source</th>
                   <th>Review</th>
                   <th>Sentiment</th>
                   <th>Issues</th>
@@ -155,14 +170,23 @@ export default function ReviewsTable({ insights = [], dlq = [], sources = [] }) 
                 {filteredInsights.map((item) => (
                   <tr key={`${item.review.source}-${item.review.review_id}`}>
                     <td>
-                      <div className="cell-primary">{item.review.author}</div>
-                      <div className="cell-meta">
-                        <span className="source-pill">{item.review.source}</span>
-                        {item.review.rating != null && (
-                          <span className="rating-pill">
-                            <Star size={11} fill="currentColor" /> {item.review.rating}
-                          </span>
-                        )}
+                      <div className="author-cell">
+                        <span className={`avatar ${avatarTone(item.review.author)}`}>
+                          {getInitials(item.review.author)}
+                        </span>
+                        <div>
+                          <div className="cell-primary">{item.review.author}</div>
+                          <div className="cell-meta">
+                            <span className={`source-pill source-${item.review.source}`}>
+                              {item.review.source}
+                            </span>
+                            {item.review.rating != null && (
+                              <span className="rating-pill">
+                                <Star size={11} fill="currentColor" /> {item.review.rating}
+                              </span>
+                            )}
+                          </div>
+                        </div>
                       </div>
                     </td>
                     <td className="cell-review">{item.review.text}</td>
@@ -189,7 +213,7 @@ export default function ReviewsTable({ insights = [], dlq = [], sources = [] }) 
                         {formatLabel(item.insight.urgency)}
                       </span>
                       {item.insight.requires_followup && (
-                        <div className="followup-tag">Follow-up</div>
+                        <div className="followup-tag">● Follow-up</div>
                       )}
                     </td>
                     <td className="cell-summary">{item.insight.actionable_summary}</td>
@@ -223,15 +247,17 @@ export default function ReviewsTable({ insights = [], dlq = [], sources = [] }) 
                 {filteredDlq.map((record) => (
                   <tr key={`${record.review.source}-${record.review.review_id}`}>
                     <td>
-                      <div className="cell-primary">{record.review.review_id}</div>
-                      <span className="source-pill">{record.review.source}</span>
+                      <div className="cell-primary mono">{record.review.review_id}</div>
+                      <span className={`source-pill source-${record.review.source}`}>
+                        {record.review.source}
+                      </span>
                     </td>
                     <td className="cell-review">{record.review.text}</td>
                     <td>
                       <code className="error-code">{record.error_type}</code>
                     </td>
                     <td className="cell-summary">{record.last_error || record.error_message}</td>
-                    <td>{record.attempts}</td>
+                    <td className="mono">{record.attempts}</td>
                     <td>
                       {record.resolved_at ? (
                         <span className="badge badge-sentiment-positive">Resolved</span>

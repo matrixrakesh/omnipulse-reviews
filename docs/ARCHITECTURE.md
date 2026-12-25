@@ -62,5 +62,5 @@ Core extraction output (`ReviewInsight`):
 - `GET /summary/stream` uses `SseFormatter` to stream typed Server-Sent Events (`SseChunkEvent`, `SseDoneEvent`, `SseErrorEvent` serialized via `model_dump_json()`) and polls `request.is_disconnected()` to stop generation early when a client closes the connection.
 
 ## 6. React Dashboard (`frontend/`)
-- Built with **Vite + React**, **Recharts**, and **lucide-react**, configured via `VITE_API_BASE_URL` (`frontend/.env.example`).
-- Components: `KpiCards`, `Charts` (Sentiment donut, Issue Categories horizontal bar, Urgency Distribution bar), `IngestPanel` (all 4 adapters + `Run Analysis`), `ReviewsTable` (filterable **Analyzed Reviews** and **DLQ Records** tabs), and `SummaryStream` (`EventSource` SSE client).
+- Built with **Vite + React**, **Recharts**, and **lucide-react**, configured via `VITE_API_BASE_URL` (`frontend/.env.example`), using **Plus Jakarta Sans** / **JetBrains Mono** typography and a persisted **Light / Dark theme toggle** (`data-theme`).
+- Components: `KpiCards` (coverage progress bar and contextual stats), `Charts` (Sentiment donut with center callout & percentage legend pills, gradient Issue Categories horizontal bar, Urgency Distribution bar, instant rendering & adaptive tooltips), `IngestPanel` (icon-labeled segmented tabs for all 4 adapters + `Run Analysis`), `ReviewsTable` (author initials avatars, source-tinted pills, and filterable **Analyzed Reviews** / **DLQ Records** tabs), and `SummaryStream` (Markdown-lite SSE briefing renderer with copy button and typing indicator).

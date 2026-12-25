@@ -130,7 +130,7 @@ npm install
 npm run dev
 ```
 
-Open `http://127.0.0.1:5173` in your browser (CORS is preconfigured for `localhost:5173` and `127.0.0.1:5173` via `CORS_ORIGINS`).
+Open `http://127.0.0.1:5173` in your browser (CORS is preconfigured for `localhost:5173` and `127.0.0.1:5173` via `CORS_ORIGINS`). Includes Light/Dark theme toggle, KPI coverage cards, segmented multi-source ingest tabs, instant Recharts visualizations, filterable Reviews/DLQ tables, and a live Markdown-formatted SSE executive summary with copy support.
 
 ### API Endpoints
 
