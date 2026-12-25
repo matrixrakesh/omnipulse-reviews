@@ -6,6 +6,7 @@ from typing import AsyncIterator, Optional
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ValidationError
 
@@ -15,6 +16,7 @@ from src.pipeline import BaseLLMClient, OpenAICompatibleLLMClient, ReviewPipelin
 from src.schemas import (
     AnalysisResult,
     AnalyzeRequest,
+    DashboardResponse,
     HealthResponse,
     IngestionResult,
     IngestRequest,
@@ -99,6 +101,14 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=Settings().parsed_cors_origins(),
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 
 def get_settings(request: Request) -> Settings:
     settings: Optional[Settings] = getattr(request.app.state, "settings", None)
@@ -174,15 +184,58 @@ async def health(
     )
 
 
+@app.get("/dashboard", response_model=DashboardResponse)
+async def dashboard(
+    source: Optional[str] = Query(default=None),
+    include_resolved: bool = Query(default=True),
+    store: BaseReviewStore = Depends(get_store),
+    registry: AdapterRegistry = Depends(get_adapter_registry),
+) -> DashboardResponse:
+    """Return aggregated metrics, analyzed insights, and DLQ records for the dashboard."""
+    source_filter = source.strip() or None if source is not None else None
+    stored_reviews = store.list_reviews(source=source_filter)
+    insights = store.list_insights(source=source_filter)
+    all_dlq = store.list_dlq(include_resolved=include_resolved)
+    if source_filter is not None:
+        all_dlq = [record for record in all_dlq if record.review.source == source_filter]
+    unresolved_dlq = [record for record in all_dlq if record.resolved_at is None]
+
+    metrics = ReviewPipeline.aggregate_insights(
+        insights,
+        dlq=unresolved_dlq,
+        total_reviews=len(stored_reviews),
+    )
+    return DashboardResponse(
+        metrics=metrics,
+        insights=insights,
+        dlq=all_dlq,
+        counts=store.counts(),
+        sources=registry.list_sources(),
+    )
+
+
 @app.post("/ingest", response_model=IngestionResult)
 async def ingest(
     payload: IngestRequest,
+    settings: Settings = Depends(get_settings),
     store: BaseReviewStore = Depends(get_store),
     registry: AdapterRegistry = Depends(get_adapter_registry),
 ) -> IngestionResult:
     """Fetch reviews from a registered adapter, normalize to RawReview, and deduplicate."""
+    fetch_params = payload.params.model_dump()
+    secret_to_redact: Optional[str] = None
+    if payload.source == "youtube":
+        resolved_youtube_key = fetch_params.get("api_key") or settings.youtube_api_key
+        if not resolved_youtube_key:
+            raise HTTPException(
+                status_code=503,
+                detail="YouTube API key is not configured. Set YOUTUBE_API_KEY in .env or pass params.api_key.",
+            )
+        fetch_params["api_key"] = resolved_youtube_key
+        secret_to_redact = resolved_youtube_key
+
     try:
-        fetched = await registry.fetch(payload.source, **payload.params.model_dump())
+        fetched = await registry.fetch(payload.source, **fetch_params)
     except ValidationError as exc:
         errors = [
             {
@@ -194,12 +247,17 @@ async def ingest(
         ]
         raise HTTPException(status_code=400, detail=errors) from exc
     except (ValueError, TypeError, FileNotFoundError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        detail = str(exc).replace(secret_to_redact, "***") if secret_to_redact else str(exc)
+        raise HTTPException(status_code=400, detail=detail) from exc
     except httpx.HTTPError as exc:
-        raise HTTPException(status_code=502, detail=f"Upstream fetch failed: {exc}") from exc
+        detail = f"Upstream fetch failed: {exc}"
+        if secret_to_redact:
+            detail = detail.replace(secret_to_redact, "***")
+        raise HTTPException(status_code=502, detail=detail) from exc
     except Exception as exc:
-        logger.exception("Adapter fetch failed", extra={"source": payload.source})
-        raise HTTPException(status_code=502, detail=f"Adapter error: {exc}") from exc
+        detail = str(exc).replace(secret_to_redact, "***") if secret_to_redact else str(exc)
+        logger.error("Adapter fetch failed", extra={"source": payload.source, "error": detail})
+        raise HTTPException(status_code=502, detail=f"Adapter error: {detail}") from exc
 
     unique, batch_duplicates = ReviewPipeline.deduplicate_in_batch(fetched)
     new_reviews, store_duplicates = store.save_reviews(unique)

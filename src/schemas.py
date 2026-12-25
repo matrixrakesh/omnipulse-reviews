@@ -155,6 +155,16 @@ class HealthResponse(BaseModel):
     counts: Dict[str, int] = Field(default_factory=dict)
 
 
+class DashboardResponse(BaseModel):
+    """Aggregated historical snapshot for the React dashboard."""
+
+    metrics: AggregatedMetrics
+    insights: List[AnalyzedReview] = Field(default_factory=list)
+    dlq: List[DeadLetterRecord] = Field(default_factory=list)
+    counts: Dict[str, int] = Field(default_factory=dict)
+    sources: List[str] = Field(default_factory=list)
+
+
 class AppStoreIngestParams(BaseModel):
     """Validated parameters for Apple App Store ingestion."""
 
@@ -242,6 +252,30 @@ class CsvIngestParams(BaseModel):
         return self
 
 
+class YouTubeIngestParams(BaseModel):
+    """Validated parameters for YouTube Data API v3 comment ingestion."""
+
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    video_id: str = Field(..., min_length=1)
+    api_key: Optional[str] = Field(default=None)
+    max_results: int = Field(default=100, ge=1, le=500)
+    order: Literal["time", "relevance"] = "time"
+    timeout: float = Field(default=10.0, gt=0, le=120.0)
+
+    @field_validator("api_key", mode="before")
+    @classmethod
+    def _empty_key_to_none(cls, value: Any) -> Optional[str]:
+        if value is None:
+            return None
+        return _strip_optional(str(value))
+
+    @field_validator("order", mode="before")
+    @classmethod
+    def _normalize_order(cls, value: Any) -> str:
+        return str(value).strip().lower()
+
+
 class AppStoreIngestRequest(BaseModel):
     """Request body for Apple App Store ingestion."""
 
@@ -269,8 +303,17 @@ class CsvIngestRequest(BaseModel):
     params: CsvIngestParams
 
 
+class YouTubeIngestRequest(BaseModel):
+    """Request body for YouTube comment ingestion."""
+
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    source: Literal["youtube"]
+    params: YouTubeIngestParams
+
+
 IngestRequest = Annotated[
-    Union[AppStoreIngestRequest, PlayStoreIngestRequest, CsvIngestRequest],
+    Union[AppStoreIngestRequest, PlayStoreIngestRequest, CsvIngestRequest, YouTubeIngestRequest],
     Field(discriminator="source"),
 ]
 

@@ -1,6 +1,17 @@
 # OmniPulse — Async Multi-Source Review Analysis & Insights Engine
 
-A generic, platform-agnostic review intelligence engine built with Python, `asyncio`, Pydantic v2, FastAPI, and LLMs. It ingests live customer reviews from multiple sources (Apple App Store, Google Play Store, CSVs, and planned YouTube Data API v3 support), normalizes them into a canonical schema, extracts structured multi-label insights with bounded concurrency, and serves real-time manager summaries.
+A generic, platform-agnostic review intelligence engine built with Python, `asyncio`, Pydantic v2, FastAPI, and LLMs. It ingests live customer reviews from multiple sources (Apple App Store, Google Play Store, CSVs, and YouTube Data API v3), normalizes them into a canonical schema, extracts structured multi-label insights with bounded concurrency, and serves real-time manager summaries.
+
+## Screenshots
+
+### Dashboard Overview (KPIs, Ingest & Analyze, SSE Summary, Charts)
+![OmniPulse Dashboard Overview](docs/screenshots/dashboard-overview.png)
+
+### Full Dashboard & Analyzed Reviews Table
+![OmniPulse Full Dashboard](docs/screenshots/dashboard-full.png)
+
+### FastAPI Interactive OpenAPI Docs (`/docs`)
+![OmniPulse API Docs](docs/screenshots/api-docs.png)
 
 ## Documentation
 
@@ -13,9 +24,9 @@ A generic, platform-agnostic review intelligence engine built with Python, `asyn
 ## Architecture
 
 ```text
-[Apple App Store]  [Google Play]  [CSV]  [YouTube API (planned)]
-        \              |           /            /
-         +-------------+----------+------------+
+[Apple App Store]  [Google Play]  [CSV]  [YouTube API]
+        \              |           /         /
+         +-------------+----------+---------+
                         v
             Canonical RawReview Schema
                         |
@@ -39,7 +50,28 @@ omnipulse-reviews/
 ├── docs/
 │   ├── API.md
 │   ├── ARCHITECTURE.md
-│   └── DATA_SOURCES.md
+│   ├── DATA_SOURCES.md
+│   └── screenshots/
+│       ├── api-docs.png
+│       ├── dashboard-full.png
+│       └── dashboard-overview.png
+├── frontend/
+│   ├── .env.example
+│   ├── index.html
+│   ├── package.json
+│   ├── vite.config.js
+│   └── src/
+│       ├── api/
+│       │   └── client.js
+│       ├── components/
+│       │   ├── Charts.jsx
+│       │   ├── IngestPanel.jsx
+│       │   ├── KpiCards.jsx
+│       │   ├── ReviewsTable.jsx
+│       │   └── SummaryStream.jsx
+│       ├── App.jsx
+│       ├── index.css
+│       └── main.jsx
 ├── src/
 │   ├── __init__.py
 │   ├── config.py
@@ -53,7 +85,8 @@ omnipulse-reviews/
 │       ├── registry.py
 │       ├── appstore.py
 │       ├── playstore.py
-│       └── csv_loader.py
+│       ├── csv_loader.py
+│       └── youtube.py
 ├── tests/
 │   ├── conftest.py
 │   ├── test_schemas.py
@@ -88,10 +121,22 @@ uvicorn src.main:app --reload
 
 Interactive Swagger docs: `http://127.0.0.1:8000/docs`
 
+## Run the React Frontend
+
+```bash
+cd frontend
+cp .env.example .env       # Points VITE_API_BASE_URL to http://127.0.0.1:8000
+npm install
+npm run dev
+```
+
+Open `http://127.0.0.1:5173` in your browser (CORS is preconfigured for `localhost:5173` and `127.0.0.1:5173` via `CORS_ORIGINS`).
+
 ### API Endpoints
 
 - `GET /health` — Service status, active store backend, provider/model config (no secrets), and stored record counts.
-- `POST /ingest` — Fetches reviews from an adapter (`apple_appstore`, `google_play`, or `csv`), validates strictly via discriminated Pydantic v2 request schemas (`extra="forbid"`, returning `422` on invalid/unknown fields), normalizes to `RawReview`, and deduplicates by `(source, review_id)`.
+- `GET /dashboard` — Aggregated metrics, analyzed reviews, DLQ records, and registered sources for the dashboard (optional `?source=` and `?include_resolved=` filters).
+- `POST /ingest` — Fetches reviews from an adapter (`apple_appstore`, `google_play`, `csv`, or `youtube`), validates strictly via discriminated Pydantic v2 request schemas (`extra="forbid"`, returning `422` on invalid/unknown fields), normalizes to `RawReview`, and deduplicates by `(source, review_id)`.
 - `POST /analyze` — Runs bounded async LLM classification with retries and DLQ isolation, returning aggregated metrics, insights, and DLQ records.
 - `GET /summary/stream` — Streams a stakeholder summary via Server-Sent Events (SSE) with disconnect handling.
 

@@ -9,6 +9,7 @@ flowchart LR
     A[App Store Adapter] --> N[RawReview]
     B[Play Store Adapter] --> N
     C[CSV Loader Adapter] --> N
+    Y[YouTube Adapter] --> N
     N --> D["ReviewStore\n(source, review_id) dedup"]
     D --> P["Pipeline\nSemaphore + tenacity"]
     P --> L["OpenAICompatibleLLMClient\nstrict JSON Schema / fallback"]
@@ -16,7 +17,8 @@ flowchart LR
     L -->|Parse / Exhausted Retry| Q["DLQ Store\n(upsert + resolved_at)"]
     I --> M[AggregatedMetrics]
     Q --> M
-    M --> S["FastAPI + SSE\n/health /ingest /analyze /summary/stream"]
+    M --> S["FastAPI + CORS + SSE\n/health /dashboard /ingest /analyze /summary/stream"]
+    S --> UI["React Dashboard\nVite + Recharts"]
 ```
 
 ## 1. Canonical Data Layer & Validation (`src/schemas.py`, `src/config.py`)
@@ -40,7 +42,7 @@ Core extraction output (`ReviewInsight`):
 
 ## 3. Adapters & Registry (`src/adapters/`)
 - `BaseReviewAdapter(ABC)` (`src/adapters/base.py`) defines `source_name`, optional `params_model`, `validate_params()`, and `async def fetch(**params) -> list[RawReview]`.
-- Concrete subclasses: `AppStoreAdapter` (internal `_AppStoreEntry` model), `PlayStoreAdapter` (internal `_PlayStoreItem` model), and `CsvReviewAdapter` (row-level `RawReview` validation with `parse_with_report()` and `last_skipped_rows`). Module-level wrapper functions are preserved for backward compatibility.
+- Concrete subclasses: `AppStoreAdapter` (internal `_AppStoreEntry` model), `PlayStoreAdapter` (internal `_PlayStoreItem` model), `CsvReviewAdapter` (row-level `RawReview` validation with `parse_with_report()` and `last_skipped_rows`), and `YouTubeAdapter` (internal `_YouTubeCommentThread` models with `nextPageToken` pagination and API key redaction). Module-level wrapper functions are preserved for backward compatibility.
 - `AdapterRegistry` (`src/adapters/registry.py`) maps canonical source names to adapter instances (via `AdapterRegistry.create_default()`) so `POST /ingest` dispatches dynamically without `if/elif` chains.
 
 ## 4. Pipeline & LLM Abstraction (`src/pipeline.py`)
@@ -55,4 +57,10 @@ Core extraction output (`ReviewInsight`):
 ## 5. API & Streaming Lifecycle (`src/main.py`)
 - `ServiceContainer` owns startup/shutdown lifecycle for `Settings`, `BaseReviewStore`, `AdapterRegistry`, optional `BaseLLMClient`, and `ReviewPipeline` attached to `app.state`, cleanly awaiting `llm_client.aclose()` and calling `store.close()`.
 - Dependencies (`get_settings`, `get_store`, `get_adapter_registry`, `get_llm_client`, `get_pipeline`) are injected via `Depends(...)` so endpoints stay thin and easy to override in tests.
+- `GET /dashboard` returns a single `DashboardResponse` snapshot (`metrics`, `insights`, `dlq`, `counts`, `sources`) with optional `?source=` and `?include_resolved=` filters so the frontend can restore persisted state on refresh.
+- `CORSMiddleware` is configured via `CORS_ORIGINS` (defaults to `http://localhost:5173,http://127.0.0.1:5173`).
 - `GET /summary/stream` uses `SseFormatter` to stream typed Server-Sent Events (`SseChunkEvent`, `SseDoneEvent`, `SseErrorEvent` serialized via `model_dump_json()`) and polls `request.is_disconnected()` to stop generation early when a client closes the connection.
+
+## 6. React Dashboard (`frontend/`)
+- Built with **Vite + React**, **Recharts**, and **lucide-react**, configured via `VITE_API_BASE_URL` (`frontend/.env.example`).
+- Components: `KpiCards`, `Charts` (Sentiment donut, Issue Categories horizontal bar, Urgency Distribution bar), `IngestPanel` (all 4 adapters + `Run Analysis`), `ReviewsTable` (filterable **Analyzed Reviews** and **DLQ Records** tabs), and `SummaryStream` (`EventSource` SSE client).

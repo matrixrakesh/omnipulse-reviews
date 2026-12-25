@@ -227,7 +227,7 @@ async def test_adapter_subclasses_and_registry():
     )
 
     registry = build_default_registry()
-    assert registry.list_sources() == ["apple_appstore", "csv", "google_play"]
+    assert registry.list_sources() == ["apple_appstore", "csv", "google_play", "youtube"]
     assert isinstance(registry.get("apple_appstore"), (BaseReviewAdapter, AppStoreAdapter))
     assert isinstance(registry.get("google_play"), (BaseReviewAdapter, PlayStoreAdapter))
     assert isinstance(registry.get("csv"), (BaseReviewAdapter, CsvReviewAdapter))
@@ -295,5 +295,135 @@ async def test_playstore_skips_malformed_and_csv_reports_skipped(monkeypatch):
     assert skipped[0]["row"] == 3
     assert skipped[0]["reason"] == "empty text"
     assert csv_adapter.last_skipped_rows == skipped
+
+
+@pytest.mark.asyncio
+async def test_youtube_adapter_pagination_normalization_and_errors():
+    from src.adapters import YouTubeAdapter, fetch_youtube_reviews
+
+    pages = [
+        {
+            "nextPageToken": "page-2",
+            "items": [
+                {
+                    "id": "thread-1",
+                    "snippet": {
+                        "topLevelComment": {
+                            "id": "yt-1",
+                            "snippet": {
+                                "authorDisplayName": "Asha",
+                                "textOriginal": "Really clear walkthrough!",
+                                "publishedAt": "2026-12-20T10:00:00Z",
+                            },
+                        }
+                    },
+                },
+                {
+                    "id": "thread-blank",
+                    "snippet": {
+                        "topLevelComment": {
+                            "id": "yt-blank",
+                            "snippet": {
+                                "authorDisplayName": "Ghost",
+                                "textOriginal": "   ",
+                                "publishedAt": "2026-12-20T10:01:00Z",
+                            },
+                        }
+                    },
+                },
+                {
+                    "id": "thread-no-author",
+                    "snippet": {
+                        "topLevelComment": {
+                            "id": "yt-2",
+                            "snippet": {
+                                "textDisplay": "Audio cuts out at 04:12",
+                                "updatedAt": "2026-12-20T10:02:00Z",
+                            },
+                        }
+                    },
+                },
+            ],
+        },
+        {
+            "items": [
+                {
+                    "id": "thread-3",
+                    "snippet": {
+                        "topLevelComment": {
+                            "snippet": {
+                                "authorDisplayName": "Dev",
+                                "textOriginal": "Fallback to thread ID works.",
+                            }
+                        }
+                    },
+                },
+                {
+                    "id": "thread-4",
+                    "snippet": {
+                        "topLevelComment": {
+                            "id": "yt-4",
+                            "snippet": {
+                                "authorDisplayName": "Extra",
+                                "textOriginal": "Should be truncated by max_results=3",
+                            },
+                        }
+                    },
+                },
+            ]
+        },
+    ]
+    seen_tokens = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/youtube/v3/commentThreads"
+        assert request.url.params["videoId"] == "vid-123"
+        assert request.url.params["key"] == "secret-yt-key"
+        token = request.url.params.get("pageToken")
+        seen_tokens.append(token)
+        return httpx.Response(200, json=pages[0] if token is None else pages[1])
+
+    real_client = httpx.AsyncClient
+    transport = httpx.MockTransport(handler)
+    with patch(
+        "src.adapters.youtube.httpx.AsyncClient",
+        lambda **kw: real_client(transport=transport, **kw),
+    ):
+        reviews = await fetch_youtube_reviews(
+            video_id="vid-123",
+            api_key="secret-yt-key",
+            max_results=3,
+        )
+
+    assert seen_tokens == [None, "page-2"]
+    assert len(reviews) == 3
+    assert [r.review_id for r in reviews] == ["yt-1", "yt-2", "thread-3"]
+    assert all(r.source == "youtube" and r.rating is None for r in reviews)
+    assert reviews[1].author == "Anonymous"
+    assert reviews[1].text == "Audio cuts out at 04:12"
+    assert reviews[1].timestamp == "2026-12-20T10:02:00Z"
+    assert reviews[2].timestamp  # ISO fallback populated
+
+    # Missing API key raises ValueError
+    with pytest.raises(ValueError, match="api_key is required"):
+        await YouTubeAdapter().fetch(video_id="vid-123")
+
+    # API error sanitizes api_key from raised message
+    def err_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            403,
+            json={"error": {"message": "Bad key secret-yt-key"}},
+        )
+
+    err_transport = httpx.MockTransport(err_handler)
+    with patch(
+        "src.adapters.youtube.httpx.AsyncClient",
+        lambda **kw: real_client(transport=err_transport, **kw),
+    ):
+        with pytest.raises(RuntimeError) as exc_info:
+            await fetch_youtube_reviews(video_id="vid-123", api_key="secret-yt-key")
+    assert "secret-yt-key" not in str(exc_info.value)
+    assert "403" in str(exc_info.value)
+
 
 

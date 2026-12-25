@@ -23,6 +23,9 @@ CI (`.github/workflows/ci.yml`) runs both linting and offline tests on Python 3.
 ```bash
 ruff check .
 python -m pytest -v
+
+# If modifying frontend/
+cd frontend && npm run build
 ```
 
 Open a pull request with a concise summary of your change and test results.

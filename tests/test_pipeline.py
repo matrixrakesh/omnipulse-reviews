@@ -360,7 +360,7 @@ async def test_oop_factories_and_base_llm_abc():
     assert issubclass(FakeLLMClient, BaseLLMClient)
 
     registry = AdapterRegistry.create_default()
-    assert registry.list_sources() == ["apple_appstore", "csv", "google_play"]
+    assert registry.list_sources() == ["apple_appstore", "csv", "google_play", "youtube"]
 
     store = BaseReviewStore.from_settings(Settings(_env_file=None, store_backend="memory"))
     assert isinstance(store, InMemoryReviewStore)

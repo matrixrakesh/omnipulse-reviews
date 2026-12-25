@@ -6,6 +6,7 @@ from src.adapters.appstore import AppStoreAdapter
 from src.adapters.base import BaseReviewAdapter
 from src.adapters.csv_loader import CsvReviewAdapter
 from src.adapters.playstore import PlayStoreAdapter
+from src.adapters.youtube import YouTubeAdapter
 from src.schemas import RawReview
 
 
@@ -42,6 +43,7 @@ class AdapterRegistry:
         registry.register(AppStoreAdapter())
         registry.register(PlayStoreAdapter())
         registry.register(CsvReviewAdapter())
+        registry.register(YouTubeAdapter())
         return registry
 
 

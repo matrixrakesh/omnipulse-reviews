@@ -42,6 +42,7 @@ class Settings(BaseSettings):
     openai_api_key: Optional[str] = Field(default=None)
     groq_api_key: Optional[str] = Field(default=None)
     gemini_api_key: Optional[str] = Field(default=None)
+    youtube_api_key: Optional[str] = Field(default=None)
 
     # Concurrency & reliability
     llm_max_concurrency: int = Field(default=5, ge=1, le=100)
@@ -55,6 +56,9 @@ class Settings(BaseSettings):
     # Logging
     log_level: LogLevel = Field(default="INFO")
 
+    # API / CORS
+    cors_origins: str = Field(default="http://localhost:5173,http://127.0.0.1:5173")
+
     @field_validator(
         "llm_api_key",
         "llm_base_url",
@@ -62,6 +66,7 @@ class Settings(BaseSettings):
         "openai_api_key",
         "groq_api_key",
         "gemini_api_key",
+        "youtube_api_key",
         mode="before",
     )
     @classmethod
@@ -88,6 +93,10 @@ class Settings(BaseSettings):
         if self.store_backend == "sqlite" and not self.sqlite_path.strip():
             raise ValueError("SQLITE_PATH must be non-empty when STORE_BACKEND='sqlite'.")
         return self
+
+    def parsed_cors_origins(self) -> list[str]:
+        """Return comma-separated CORS_ORIGINS as a cleaned list of origins."""
+        return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
 
     def resolved_base_url(self) -> Optional[str]:
         """Return explicit LLM_BASE_URL or the default URL for the selected provider."""

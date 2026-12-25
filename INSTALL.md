@@ -108,6 +108,8 @@ LLM_MODEL=gpt-4o-mini
 LLM_MAX_CONCURRENCY=5      # Bound concurrent LLM calls (avoid HTTP 429)
 LLM_TIMEOUT_SECONDS=30.0
 LLM_MAX_RETRIES=3
+YOUTUBE_API_KEY=           # Optional: enables live YouTube comment ingestion
+CORS_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
 STORE_BACKEND=sqlite       # sqlite | memory
 SQLITE_PATH=data/omnipulse.db  # Required non-empty when STORE_BACKEND=sqlite
 LOG_LEVEL=INFO             # DEBUG | INFO | WARNING | ERROR | CRITICAL
@@ -151,7 +153,27 @@ See [docs/API.md](docs/API.md) for endpoint payloads and SSE streaming examples.
 
 ---
 
-## 7. Troubleshooting
+## 7. Run the React Frontend (Optional)
+
+Requires **Node.js 18+** and **npm**.
+
+```bash
+cd frontend
+cp .env.example .env       # Sets VITE_API_BASE_URL=http://127.0.0.1:8000
+npm install
+npm run dev
+```
+
+Open `http://127.0.0.1:5173` in your browser while the FastAPI backend is running on port `8000`.
+
+To verify a production build:
+```bash
+npm run build
+```
+
+---
+
+## 8. Troubleshooting
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
@@ -161,3 +183,4 @@ See [docs/API.md](docs/API.md) for endpoint payloads and SSE streaming examples.
 | `PermissionError` or SQLite error on `data/omnipulse.db` | Unwritable `SQLITE_PATH` directory | Point `SQLITE_PATH` to a writable path or set `STORE_BACKEND=memory` for ephemeral runs. |
 | PowerShell blocks `Activate.ps1` | Windows script execution policy | Run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` or invoke `.venv\Scripts\python.exe` directly. |
 | `ruff: command not found` | Virtual environment not activated | Activate `.venv` or run `.venv/bin/ruff check .`. |
+| `npm install` stalls on Ubuntu / Node 18 | IPv6 resolution stall with `npm@9` | Run from inside `frontend/` with `NODE_OPTIONS=--dns-result-order=ipv4first npm install`. |

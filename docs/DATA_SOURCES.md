@@ -9,7 +9,7 @@ All adapters live under `src/adapters/`, use `async`/`await` (or wrap blocking c
 | `apple_appstore` | `src/adapters/appstore.py` | None (public RSS JSON feed) | Implemented |
 | `google_play` | `src/adapters/playstore.py` | None (`google-play-scraper`) | Implemented |
 | `csv` | `src/adapters/csv_loader.py` | None (local file or inline string) | Implemented |
-| `youtube` | — | YouTube Data API v3 key | Planned (not yet implemented) |
+| `youtube` | `src/adapters/youtube.py` | YouTube Data API v3 key | Implemented |
 
 ## Apple App Store (Implemented)
 - **Adapter:** `src/adapters/appstore.py` (`AppStoreAdapter`; wrapper: `fetch_appstore_reviews`)
@@ -30,9 +30,12 @@ All adapters live under `src/adapters/`, use `async`/`await` (or wrap blocking c
 - **Features:** Case-insensitive header alias matching (`id`/`review_id`, `author`/`user`/`reviewer`, `rating`/`score`/`stars`, `text`/`review`/`content`/`comment`/`body`, `timestamp`/`date`/`created_at`), custom `column_map` overrides, UTF-8 BOM handling, deterministic SHA-256 fallback IDs when no ID column is present, and skipped-row reporting via `parse_with_report()` / `last_skipped_rows`.
 - **Parameters (`CsvIngestParams`, `extra="forbid"`):** `csv_content` **or** `file_path` *(at least one required)*, `source_label` (`"csv"`), `column_map` (dict), `encoding` (`"utf-8"`).
 
-## YouTube Data API v3 (Planned — Not Yet Implemented)
-- Planned adapter for ingesting video comments via `commentThreads.list`.
-- Will require a Google Cloud project with YouTube Data API v3 enabled and an API key.
+## YouTube Data API v3 (Implemented)
+- **Adapter:** `src/adapters/youtube.py` (`YouTubeAdapter`; wrapper: `fetch_youtube_reviews`)
+- **Auth:** Requires a Google Cloud YouTube Data API v3 key (`YOUTUBE_API_KEY` in `.env`, or passed per request as `params.api_key`).
+- **Endpoint:** `https://www.googleapis.com/youtube/v3/commentThreads` (`part=snippet`, `textFormat=plainText`)
+- **Resilience & Pagination:** Uses `httpx.AsyncClient` and internal Pydantic v2 models (`_YouTubeCommentThread`, `_YouTubeThreadSnippet`, `_YouTubeTopLevelComment`, `_YouTubeCommentSnippet`); paginates via `nextPageToken` up to `max_results`, skips blank IDs/text safely, sets `rating=None`, defaults missing authors to `"Anonymous"`, and redacts `api_key` from errors.
+- **Parameters (`YouTubeIngestParams`, `extra="forbid"`):** `video_id` *(required)*, `api_key` *(optional override for `YOUTUBE_API_KEY`)*, `max_results` (`1..500`, default `100`), `order` (`"time"` | `"relevance"`, default `"time"`), `timeout` (`0 < timeout <= 120`, default `10.0`).
 
 ## Adding a Custom Adapter
 1. Create `src/adapters/<source>.py`.

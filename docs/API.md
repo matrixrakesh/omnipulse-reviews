@@ -3,6 +3,8 @@
 Base URL (local development): `http://127.0.0.1:8000`  
 Interactive Swagger UI: `http://127.0.0.1:8000/docs`
 
+![OmniPulse FastAPI OpenAPI Docs](screenshots/api-docs.png)
+
 ---
 
 ## `GET /health`
@@ -29,6 +31,36 @@ Returns service status, active storage backend, configured provider/model (never
 
 ---
 
+## `GET /dashboard`
+
+Returns a single snapshot of historical state stored in SQLite/memory for the React dashboard, including accurate `total_reviews`, aggregated metrics, analyzed insights, DLQ records, overall counts, and registered source names.
+
+**Query Parameters:**
+- `source` *(optional)* — filter reviews, insights, and DLQ records to one source.
+- `include_resolved` *(optional, default `true`)* — when `false`, excludes resolved DLQ entries from `dlq`.
+
+**Response `200 OK`:**
+```json
+{
+  "metrics": {
+    "total_reviews": 12,
+    "analyzed_count": 10,
+    "dlq_count": 1,
+    "sentiment_counts": { "positive": 6, "neutral": 2, "negative": 2 },
+    "issue_counts": { "pricing": 2, "support": 1 },
+    "urgency_counts": { "high": 2, "medium": 2, "low": 6 },
+    "high_urgency_items": [],
+    "followup_queue": []
+  },
+  "insights": [],
+  "dlq": [],
+  "counts": { "reviews": 12, "insights": 10, "dlq": 1 },
+  "sources": ["apple_appstore", "csv", "google_play", "youtube"]
+}
+```
+
+---
+
 ## `POST /ingest`
 
 Fetches reviews from a supported adapter, normalizes them into `RawReview`, and deduplicates by `(source, review_id)`.
@@ -36,7 +68,7 @@ Fetches reviews from a supported adapter, normalizes them into `RawReview`, and 
 **Request Body:**
 ```json
 {
-  "source": "apple_appstore | google_play | csv",
+  "source": "apple_appstore | google_play | csv | youtube",
   "params": {}
 }
 ```
@@ -48,6 +80,7 @@ Fetches reviews from a supported adapter, normalizes them into `RawReview`, and 
 | `apple_appstore` | `app_id` (str) | `country` (default `"in"`), `timeout` (float, default `10.0`) |
 | `google_play` | `app_id` (str) | `lang` (`"en"`), `country` (`"in"`), `count` (`100`), `sort` (`"newest"` \| `"most_relevant"` \| `"rating"`) |
 | `csv` | `csv_content` (str) **or** `file_path` (str) | `source_label` (`"csv"`), `column_map` (object mapping canonical field → CSV column), `encoding` (`"utf-8"`) |
+| `youtube` | `video_id` (str) | `api_key` (overrides `YOUTUBE_API_KEY` env var), `max_results` (`1..500`, default `100`), `order` (`"time"` \| `"relevance"`), `timeout` (float, default `10.0`) |
 
 **Example (CSV inline):**
 ```bash
@@ -81,10 +114,25 @@ curl -X POST http://127.0.0.1:8000/ingest \
 }
 ```
 
+**Example (YouTube comments):**
+```bash
+curl -X POST http://127.0.0.1:8000/ingest \
+  -H "Content-Type: application/json" \
+  -d '{
+    "source": "youtube",
+    "params": {
+      "video_id": "dQw4w9WgXcQ",
+      "max_results": 50,
+      "order": "time"
+    }
+  }'
+```
+
 **Error Responses:**
-- `422 Unprocessable Entity` — unsupported `source`, missing/invalid `params` (e.g., missing `app_id`, empty CSV input, `count` out of `1..1000`), or unknown extra fields (`extra="forbid"`).
+- `422 Unprocessable Entity` — unsupported `source`, missing/invalid `params` (e.g., missing `app_id`/`video_id`, empty CSV input, `count` out of `1..1000`, `max_results` out of `1..500`), or unknown extra fields (`extra="forbid"`).
+- `503 Service Unavailable` — `source="youtube"` requested without `YOUTUBE_API_KEY` or `params.api_key`.
 - `400 Bad Request` — runtime adapter errors (e.g., missing CSV text column or unreadable `file_path`).
-- `502 Bad Gateway` — upstream HTTP or scraper failure.
+- `502 Bad Gateway` — upstream HTTP or scraper failure (secrets redacted).
 
 ---
 

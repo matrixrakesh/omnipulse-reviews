@@ -253,3 +253,159 @@ async def test_summary_stream_stops_when_client_disconnects(memory_store: InMemo
     emitted = [chunk async for chunk in response.body_iterator]
     assert len(emitted) == 1
     assert "first " in emitted[0]
+
+
+class FakeYouTubeAdapter(BaseReviewAdapter):
+    source_name = "youtube"
+
+    def __init__(self, reviews: List[RawReview] | None = None, exc: Exception | None = None) -> None:
+        self._reviews = reviews or []
+        self._exc = exc
+        self.last_api_key: str | None = None
+
+    async def fetch(self, **params: Any) -> List[RawReview]:
+        self.last_api_key = params.get("api_key")
+        if self._exc is not None:
+            raise self._exc
+        return list(self._reviews)
+
+
+@pytest.mark.asyncio
+async def test_ingest_youtube_key_resolution_dedup_and_errors(
+    api_settings: Settings,
+    memory_store: InMemoryReviewStore,
+):
+    yt_review = RawReview(
+        source="youtube",
+        review_id="yt-100",
+        author="Kiran",
+        rating=None,
+        text="Great explanation of async Python.",
+        timestamp="2026-12-22T09:00:00Z",
+    )
+    fake_yt = FakeYouTubeAdapter(reviews=[yt_review])
+    registry = AdapterRegistry()
+    registry.register(fake_yt)
+
+    app.dependency_overrides[get_settings] = lambda: api_settings
+    app.dependency_overrides[get_store] = lambda: memory_store
+    app.dependency_overrides[get_adapter_registry] = lambda: registry
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        # Missing API key -> 503
+        no_key = await client.post(
+            "/ingest",
+            json={"source": "youtube", "params": {"video_id": "vid-1"}},
+        )
+        # Missing video_id -> 422
+        missing_vid = await client.post("/ingest", json={"source": "youtube", "params": {}})
+        # Unknown field -> 422
+        extra = await client.post(
+            "/ingest",
+            json={"source": "youtube", "params": {"video_id": "vid-1", "typo": 1}},
+        )
+
+    assert no_key.status_code == 503
+    assert missing_vid.status_code == 422
+    assert extra.status_code == 422
+
+    yt_settings = api_settings.model_copy(update={"youtube_api_key": "yt-env-secret"})
+    app.dependency_overrides[get_settings] = lambda: yt_settings
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        first = await client.post(
+            "/ingest",
+            json={"source": "youtube", "params": {"video_id": "vid-1", "max_results": 20}},
+        )
+        second = await client.post(
+            "/ingest",
+            json={"source": "youtube", "params": {"video_id": "vid-1"}},
+        )
+
+    assert first.status_code == 200
+    assert fake_yt.last_api_key == "yt-env-secret"
+    assert first.json()["new_count"] == 1
+    assert second.status_code == 200
+    assert second.json()["new_count"] == 0
+    assert second.json()["duplicate_count"] == 1
+
+    # Upstream error sanitizes API key
+    err_registry = AdapterRegistry()
+    err_registry.register(FakeYouTubeAdapter(exc=RuntimeError("Boom with yt-env-secret")))
+    app.dependency_overrides[get_adapter_registry] = lambda: err_registry
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        err = await client.post(
+            "/ingest",
+            json={"source": "youtube", "params": {"video_id": "vid-1"}},
+        )
+    assert err.status_code == 502
+    assert "yt-env-secret" not in err.text
+
+
+@pytest.mark.asyncio
+async def test_cors_and_dashboard_endpoint(
+    api_settings: Settings,
+    memory_store: InMemoryReviewStore,
+    sample_reviews,
+):
+    from src.schemas import DeadLetterRecord
+
+    memory_store.save_reviews(sample_reviews)
+    fake_pipeline = ReviewPipeline(llm_client=FakeLLMClient(), store=memory_store)
+    await fake_pipeline.analyze_reviews(sample_reviews[:2])
+    memory_store.save_dlq(
+        [
+            DeadLetterRecord(
+                review=sample_reviews[2],
+                error_type="ValidationError",
+                error_message="bad json",
+                attempts=2,
+                failed_at="2026-12-01T12:05:00Z",
+            ),
+            DeadLetterRecord(
+                review=sample_reviews[0],
+                error_type="TimeoutError",
+                error_message="resolved earlier",
+                attempts=1,
+                failed_at="2026-12-01T09:00:00Z",
+                resolved_at="2026-12-01T10:05:00Z",
+            ),
+        ]
+    )
+
+    app.dependency_overrides[get_settings] = lambda: api_settings
+    app.dependency_overrides[get_store] = lambda: memory_store
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        preflight = await client.options(
+            "/dashboard",
+            headers={
+                "Origin": "http://localhost:5173",
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+        all_resp = await client.get("/dashboard", headers={"Origin": "http://localhost:5173"})
+        filtered_resp = await client.get("/dashboard?source=csv&include_resolved=false")
+
+    assert preflight.status_code == 200
+    assert preflight.headers.get("access-control-allow-origin") == "http://localhost:5173"
+
+    assert all_resp.status_code == 200
+    assert all_resp.headers.get("access-control-allow-origin") == "http://localhost:5173"
+    body = all_resp.json()
+    assert body["metrics"]["total_reviews"] == 3
+    assert body["metrics"]["analyzed_count"] == 2
+    assert body["metrics"]["dlq_count"] == 1
+    assert len(body["insights"]) == 2
+    assert len(body["dlq"]) == 2
+    assert "youtube" in body["sources"]
+
+    assert filtered_resp.status_code == 200
+    fbody = filtered_resp.json()
+    assert fbody["metrics"]["total_reviews"] == 1
+    assert fbody["metrics"]["analyzed_count"] == 0
+    assert fbody["metrics"]["dlq_count"] == 1
+    assert len(fbody["dlq"]) == 1
+    assert fbody["dlq"][0]["review"]["source"] == "csv"
+
+
